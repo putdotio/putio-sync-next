@@ -967,6 +967,108 @@ fn stop_ends_a_download_and_start_resumes_it() -> io::Result<()> {
 }
 
 #[test]
+fn headless_logout_clears_only_the_selected_profile() -> io::Result<()> {
+    let sync = installed(Library::new(10))?;
+    let lab = &sync.lab;
+    assert_eq!(sync.cli(&["start"])?.code, Some(0));
+    sync.sign_in()?;
+    sync.kill()?;
+    let daemon = lab.daemon()?;
+    daemon.sign_in(&lab.cloud)?;
+    daemon.kill()?;
+    let piped = lab.headless(&lab.cloud.token())?;
+    assert_eq!(piped.call(Command::Snapshot)?.account, Some(ACCOUNT));
+    let result = sync.cli(&["--profile", &lab.profile().to_string_lossy(), "logout"])?;
+    assert_eq!(result, done(SIGNED_OUT));
+    assert_eq!(piped.call(Command::Snapshot)?.account, None);
+    piped.kill()?;
+    let restarted = lab.daemon()?;
+    assert_eq!(restarted.call(Command::Snapshot)?.account, None);
+    restarted.kill()?;
+    assert_eq!(sync.cli(&["start"])?.code, Some(0));
+    wait("other profile lost its sign-in", || {
+        Ok(call(&sync.profile(), Command::Snapshot)?.account == Some(ACCOUNT))
+    })?;
+    sync.kill()?;
+    assert_eq!(sync.cli(&["logout"])?, done(SIGNED_OUT));
+    assert!(!lab.has_secret()?);
+    Ok(())
+}
+
+#[test]
+fn headless_logout_with_an_empty_store_is_repeatable() -> io::Result<()> {
+    let sync = installed(Library::new(10))?;
+    let lab = &sync.lab;
+    let piped = lab.headless(&lab.cloud.token())?;
+    assert_eq!(piped.call(Command::Snapshot)?.account, Some(ACCOUNT));
+    for _ in 0..2 {
+        let result = sync.cli(&["--profile", &lab.profile().to_string_lossy(), "logout"])?;
+        assert_eq!(result, done(SIGNED_OUT));
+        assert_eq!(piped.call(Command::Snapshot)?.account, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn headless_logout_blocks_restore_until_removal_can_finish() -> io::Result<()> {
+    for (store, retry) in [
+        (Store::Locked, true),
+        (Store::Missing, true),
+        (Store::Locked, false),
+        (Store::Missing, false),
+    ] {
+        let sync = installed(Library::new(10))?;
+        let lab = &sync.lab;
+        let daemon = lab.daemon()?;
+        daemon.sign_in(&lab.cloud)?;
+        daemon.kill()?;
+        lab.set_store(store)?;
+        let piped = lab.headless(&lab.cloud.token())?;
+        assert_eq!(piped.call(Command::Snapshot)?.account, Some(ACCOUNT));
+        lab.cloud.take_requests();
+        let result = sync.cli(&["--profile", &lab.profile().to_string_lossy(), "logout"])?;
+        assert_eq!(result.code, Some(1), "{result:?}");
+        assert!(result.err.contains("Session stopped."));
+        assert!(result.err.contains("Run \"putio-sync logout\" again."));
+        let stopped = piped.call(Command::Snapshot)?;
+        assert_eq!(stopped.account, None);
+        let warning = stopped.warning.unwrap_or_default();
+        assert!(warning.contains("Run \"putio-sync logout\" again."));
+        assert!(lab.has_secret()?);
+        lab.set_store(Store::Open)?;
+        for command in [Command::Restore, Command::Login] {
+            assert!(piped.call(command).is_err());
+            let status = piped.call(Command::Snapshot)?;
+            assert_eq!(status.account, None);
+            assert_eq!(status.warning.as_deref(), Some(warning.as_str()));
+        }
+        if retry {
+            piped.call(Command::Logout)?;
+            let status = piped.call(Command::Snapshot)?;
+            assert_eq!(status.account, None);
+            assert!(!status.warning.unwrap_or_default().contains("logout"));
+            assert!(!lab.has_secret()?);
+            assert!(lab.cloud.take_requests().is_empty());
+            continue;
+        }
+        piped.kill()?;
+        lab.set_store(store)?;
+        let blocked = lab.daemon()?;
+        let status = blocked.call(Command::Snapshot)?;
+        assert_eq!(status.account, None);
+        assert!(status.warning.unwrap_or_default().contains("logout"));
+        blocked.kill()?;
+        assert!(lab.has_secret()?);
+        lab.set_store(Store::Open)?;
+        let restarted = lab.daemon()?;
+        assert_eq!(restarted.call(Command::Snapshot)?.account, None);
+        assert!(!lab.has_secret()?);
+        assert!(lab.cloud.take_requests().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_sign_out_without_a_service_sends_nothing_and_resumes_nothing() -> io::Result<()> {
     let mut library = Library::new(10);
     let remote = library.folder(0, "Films");

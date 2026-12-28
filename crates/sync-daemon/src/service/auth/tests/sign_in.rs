@@ -386,6 +386,27 @@ async fn restarted(api: &Server, dir: &tempfile::TempDir, vault: &Memory) -> Own
 }
 
 #[test]
+fn headless_logout_removes_a_different_saved_account_without_replacing_it() {
+    run(async {
+        let api = Server::new([ok(VALIDATE, OTHER)]);
+        let (dir, vault) = (tempfile::tempdir().unwrap(), saved());
+        let mut owner =
+            Owner::headless(TOKEN.as_bytes(), api.transport.clone(), store(&dir, &vault)).unwrap();
+        owner.sign_in().await.unwrap();
+        assert_eq!(owner.account(), Some(8));
+        assert!(vault.saved.borrow().as_deref() == Some(SAVED));
+        let auth = owner.auth.as_mut().unwrap();
+        auth.logout().unwrap();
+        assert_eq!(auth.account(), None);
+        assert!(vault.saved.borrow().is_none());
+        assert!(auth.restore(Instant::now()).await.is_err());
+        assert_eq!(vault.dialogs.get(), 0);
+        assert_eq!(store(&dir, &vault).signed_out(), Some(true));
+        api.done();
+    });
+}
+
+#[test]
 fn a_login_after_a_failed_sign_out_survives_a_restart() {
     run(async {
         let api = Server::new([

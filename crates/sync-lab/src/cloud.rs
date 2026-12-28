@@ -108,6 +108,7 @@ impl Drop for Chunk<'_> {
 
 pub(crate) struct State {
     library: Library,
+    account: u64,
     pub(crate) token: String,
     pub(crate) frames: broadcast::Sender<Frame>,
     /// Connections for messages that are open now, and all so far.
@@ -193,6 +194,7 @@ impl Cloud {
         let (hold, held) = watch::channel(false);
         let state = Arc::new(Mutex::new(State {
             library,
+            account: ACCOUNT,
             token: "lab-token".into(),
             frames: broadcast::channel(16 * 1024).0,
             listeners: 0,
@@ -321,6 +323,11 @@ impl Cloud {
     /// Flip one bit in every reply with the bytes of files with this name.
     pub fn damage_file(&self, name: Option<&str>) {
         lock(&self.state).damaged = name.map(Into::into);
+    }
+
+    /// Change the account for the next sign-in after logout.
+    pub fn set_account(&self, account: u64) {
+        lock(&self.state).account = account;
     }
 
     /// The name of the account owner.
@@ -945,7 +952,7 @@ impl State {
                 return ok(if self.authorized(call) {
                     json!({
                         "result": true,
-                        "user_id": ACCOUNT,
+                        "user_id": self.account,
                         "token_id": TOKEN_ID,
                         "token_scope": "default",
                     })
@@ -1014,7 +1021,7 @@ impl State {
             ("GET", "account/info") => {
                 let token = call.query.get("download_token").map(|_| DOWNLOAD_TOKEN);
                 ok(
-                    json!({"status": "OK", "info": {"user_id": ACCOUNT, "username": self.name, "download_token": token}}),
+                    json!({"status": "OK", "info": {"user_id": self.account, "username": self.name, "download_token": token}}),
                 )
             }
             ("GET", path) => {

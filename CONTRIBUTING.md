@@ -64,6 +64,9 @@ Use a dedicated test profile and one sign-in at a time. Never pipe real credenti
   A lost response can consume the code.
 - For headless use, pipe a single API token from a secret manager to `sync-daemon PROFILE --token-stdin`.
   Close the input. Only that daemon process uses the token. Never pass it as an argument.
+  The daemon never saves this token or falls back to a saved sign-in.
+  `logout` ends the piped session and removes the profile's saved sign-in, even for a different account.
+  If the keyring is unavailable, Sync reports the failure and blocks automatic sign-in after a restart.
   Malformed input stops startup before any request. A refused token leaves the daemon signed out.
   Check `status` before restarting with a credential. Without an answer from put.io, the daemon tries again.
   After validation, `status` and `logout` work during the initial folder scan.

@@ -195,8 +195,8 @@ fn a_sign_in_revoked_while_running_stays_visible() -> io::Result<()> {
 
 #[test]
 fn a_sign_out_ends_the_tries() -> io::Result<()> {
-    let films = Films::new()?;
     for headless in [true, false] {
+        let films = Films::new()?;
         films.lab.cloud.set_offline(true);
         let daemon = if headless {
             films.lab.headless(&films.lab.cloud.token())?
@@ -211,9 +211,9 @@ fn a_sign_out_ends_the_tries() -> io::Result<()> {
         assert_eq!(films.lab.cloud.take_requests(), [""; 0]);
         shows(&daemon, "Not signed in.")?;
         daemon.kill()?;
+        let daemon = films.lab.daemon()?;
+        shows(&daemon, "Not signed in. Run \"putio-sync login\".")?;
     }
-    let daemon = films.lab.daemon()?;
-    shows(&daemon, "Not signed in. Run \"putio-sync login\".")?;
     Ok(())
 }
 

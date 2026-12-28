@@ -144,7 +144,7 @@ fn sign_in(vault: OsVault, attempt: SignIn) -> Auth {
         .build()
         .unwrap();
     let (auth, result) = validation(expected, |transport| {
-        let mut auth = Auth::new(transport, Some(Box::new(vault)));
+        let mut auth = Auth::with_vault(transport, vault);
         assert_eq!(auth.account(), None);
         let result = runtime.block_on(async {
             match attempt {

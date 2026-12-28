@@ -354,6 +354,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: SEPARATE,
+        name: "a sibling can download under a replaced parent",
+        file: LOCAL,
+        from: "if old != now && self.parents.contains(now) {",
+        to: "if false && old != now && self.parents.contains(now) {",
+        catch: Catch::Test("add", "add_waits_for_a_replaced_parent"),
+    },
+    Bug {
+        breaks: SEPARATE,
         name: "a folder that does not open counts as missing",
         file: LOCAL,
         from: "root_was_missing(error) || other() == Some(true)",
@@ -1365,6 +1373,14 @@ const BUGS: &[Bug] = &[
         from: "let _ = self.verify_folders(profile).await;",
         to: "self.verify_folders(profile).await?;",
         catch: Catch::Test("sign_in", "a_start_without_a_sign_in_still_ends_the_stop"),
+    },
+    Bug {
+        breaks: LEAVES,
+        name: "a headless sign-out leaves the saved credential",
+        file: AUTH,
+        from: "VaultAccess::Desktop(vault) | VaultAccess::LogoutOnly(vault) => remove(vault.as_ref()),",
+        to: "VaultAccess::Desktop(vault) => remove(vault.as_ref()), VaultAccess::LogoutOnly(_) => Ok(()),",
+        catch: Catch::Test("lifecycle", "headless_logout_clears_only_the_selected_profile"),
     },
     Bug {
         breaks: LEAVES,

@@ -132,7 +132,7 @@ fn retained_problems_follow_the_signed_in_account_after_removal() -> io::Result<
     assert!(!profile.clean_previous(now)?);
     let downloads = Downloads::new(None);
     for user_id in [7, 8] {
-        let mut auth = Auth::new(Https::new(crate::client())?, None);
+        let mut auth = Auth::isolated(Https::new(crate::client())?);
         auth.state = State::Active(Session {
             user_id,
             token_id: 1,
@@ -196,7 +196,7 @@ fn the_daemon_deletes_an_old_version_only_by_the_clock_of_put_io() -> io::Result
     };
     let transport = Https::new(crate::client())?;
     let time = transport.time.clone();
-    let mut auth = Auth::new(transport, None);
+    let mut auth = Auth::isolated(transport);
     auth.state = State::Active(Session {
         user_id: 7,
         token_id: 1,

@@ -385,6 +385,10 @@ fn a_drive_with_another_number_goes_on() -> io::Result<()> {
             let mut case = Case::new(kind, place)?;
             case.drive.renumber()?;
             let daemon = case.start()?;
+            if place == Place::Folder {
+                let docs = case.lab.cloud.library(|library| library.folder(0, "Docs"));
+                add(&daemon, docs, &case.drive.top().join("docs"))?;
+            }
             case.goes_on(daemon)?;
         }
     }
@@ -561,6 +565,14 @@ fn other_folders_change_while_a_drive_is_away_and_after_it_comes_back() -> io::R
             for place in [&mount, &seen] {
                 overlaps(&daemon, shows, place)?;
                 overlaps(&daemon, shows, &place.join(below).join("new"))?;
+                let sibling = place.join("docs");
+                let answer = ask(&daemon, shows, &sibling)?;
+                assert!(
+                    matches!(&answer, Answer::Refused(Refusal::OtherPair { pair, reason })
+                        if pair == "films" && reason.contains("parent folder")),
+                    "{sibling:?}: {answer:?}"
+                );
+                assert!(!sibling.try_exists()?);
             }
             overlaps(&daemon, shows, &seen.join(below))?;
             let same = ask(&daemon, shows, &case.local)?;

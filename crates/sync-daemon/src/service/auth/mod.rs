@@ -48,10 +48,15 @@ struct Pending {
 /// How long a sign-in by the user waits for the name.
 const NAME_PATIENCE: Duration = Duration::from_secs(3);
 
+enum VaultAccess {
+    Desktop(Box<dyn Vault>),
+    LogoutOnly(Box<dyn Vault>),
+}
+
 pub(super) struct Auth {
     transport: Https,
     client: Client<Https>,
-    vault: Option<Box<dyn Vault>>,
+    vault: VaultAccess,
     /// The token from standard input, until put.io accepts or refuses it.
     piped: Option<AccessToken>,
     state: State,
@@ -185,7 +190,7 @@ fn read_token(input: impl Read) -> io::Result<AccessToken> {
 }
 
 impl Auth {
-    fn new(transport: Https, vault: Option<Box<dyn Vault>>) -> Self {
+    fn new(transport: Https, vault: VaultAccess) -> Self {
         Self {
             client: Client::new(transport.clone(), None),
             transport,
@@ -205,6 +210,10 @@ impl Auth {
         Ok(Self::of_profile(Https::new(network)?, vault))
     }
 
+    fn with_vault(transport: Https, vault: impl Vault + 'static) -> Self {
+        Self::new(transport, VaultAccess::Desktop(Box::new(vault)))
+    }
+
     fn of_profile(transport: Https, vault: ProfileVault<impl Vault + 'static>) -> Self {
         let state = match vault.signed_out() {
             Some(true) => State::Out(None),
@@ -213,20 +222,21 @@ impl Auth {
         };
         Self {
             state,
-            ..Self::new(transport, Some(Box::new(vault)))
+            ..Self::with_vault(transport, vault)
         }
     }
 
-    fn piped(transport: Https, token: AccessToken) -> Self {
+    fn piped(transport: Https, token: AccessToken, vault: impl Vault + 'static) -> Self {
         Self {
             piped: Some(token),
-            ..Self::new(transport, None)
+            ..Self::new(transport, VaultAccess::LogoutOnly(Box::new(vault)))
         }
     }
 
     /// Why nobody is signed in.
     pub(super) fn why(&self) -> Option<String> {
-        self.state.why(self.vault.is_none())
+        self.state
+            .why(matches!(self.vault, VaultAccess::LogoutOnly(_)))
     }
 
     pub(super) fn account(&self) -> Option<u64> {
@@ -258,12 +268,13 @@ impl Auth {
     }
 
     fn vault(&self) -> io::Result<&dyn Vault> {
-        self.vault.as_deref().ok_or_else(|| {
-            io::Error::new(
+        match &self.vault {
+            VaultAccess::Desktop(vault) => Ok(vault.as_ref()),
+            VaultAccess::LogoutOnly(_) => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "Restart the headless daemon to supply another credential.",
-            )
-        })
+            )),
+        }
     }
 
     /// Drop the credential of the current client and its name. Also end its connection for changes
@@ -298,7 +309,9 @@ impl Auth {
         &mut self,
         remove: impl FnOnce(&dyn Vault) -> Result<(), Failure>,
     ) -> Result<(), String> {
-        let removed = self.vault.as_deref().map_or(Ok(()), remove);
+        let removed = match &self.vault {
+            VaultAccess::Desktop(vault) | VaultAccess::LogoutOnly(vault) => remove(vault.as_ref()),
+        };
         let rest = removed.err().map(logout_failure);
         self.piped = None;
         self.state = State::Out(rest.clone());
@@ -398,6 +411,9 @@ impl Auth {
 
     /// Sign in with the saved credential because the user asks for it.
     pub(super) async fn restore(&mut self, now: Instant) -> io::Result<()> {
+        if self.piped.is_none() {
+            self.vault()?;
+        }
         self.login(now)?;
         self.try_saved(now, |vault| vault.load()).await
     }
@@ -462,7 +478,7 @@ impl Auth {
             if expected != session {
                 return Err(changed());
             }
-        } else if let Some(vault) = &self.vault {
+        } else if let VaultAccess::Desktop(vault) = &self.vault {
             vault.save(&session, &token).map_err(storage)?;
         }
         self.listener = None;

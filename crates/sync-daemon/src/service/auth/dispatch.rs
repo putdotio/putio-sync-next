@@ -1,7 +1,7 @@
 use super::catalog::{Gone, OutsidePair, TooLarge, lost};
 use super::events::Listener;
 use super::state::State;
-use super::{Auth, Https, Scope, read_token, signed_out};
+use super::{Auth, Https, ProfileVault, Scope, Vault, read_token, signed_out};
 use crate::service::{folders::path, settings};
 use putio_sdk::{AccessToken, FileId};
 use std::borrow::Cow;
@@ -234,15 +234,19 @@ impl Owner {
             }
             let transport = Https::new(network)?;
             transport.attach(profile.deadlines())?;
-            return Self::headless(io::stdin().lock(), transport);
+            return Self::headless(io::stdin().lock(), transport, ProfileVault::new(root));
         }
         let auth = Auth::desktop(root, network)?;
         auth.transport.attach(profile.deadlines())?;
         Ok(Self::new(auth))
     }
 
-    pub(super) fn headless(input: impl io::Read, transport: Https) -> io::Result<Self> {
-        Ok(Self::new(Auth::piped(transport, read_token(input)?)))
+    pub(super) fn headless(
+        input: impl io::Read,
+        transport: Https,
+        vault: impl Vault + 'static,
+    ) -> io::Result<Self> {
+        Ok(Self::new(Auth::piped(transport, read_token(input)?, vault)))
     }
 
     /// How long until the next automatic sign-in or the end of an unused link code. `None` while

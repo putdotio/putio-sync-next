@@ -302,6 +302,12 @@ struct Memory {
     saved: Rc<RefCell<Option<String>>>,
 }
 
+impl Auth {
+    pub(super) fn isolated(transport: Https) -> Self {
+        Self::new(transport, VaultAccess::LogoutOnly(Box::<Memory>::default()))
+    }
+}
+
 impl Memory {
     fn check(&self) -> Result<(), Failure> {
         if self.locked.get() {
@@ -533,7 +539,7 @@ impl Server {
     }
 
     fn auth(&self, vault: &Memory) -> Auth {
-        Auth::new(self.transport.clone(), Some(Box::new(vault.clone())))
+        Auth::with_vault(self.transport.clone(), vault.clone())
     }
 
     fn done(self) {
@@ -660,7 +666,7 @@ fn headless_credentials_never_reach_storage_or_survive_revocation() {
             ok(VALIDATE, OTHER),
         ] {
             let api = Server::new([ok(VALIDATE, USER), response]);
-            let mut auth = Auth::new(api.transport.clone(), None);
+            let mut auth = Auth::isolated(api.transport.clone());
             let token = read_token(format!("{TOKEN}\r\n").as_bytes()).unwrap();
             auth.authenticate(token, None).await.unwrap();
             assert_eq!(auth.account(), Some(7));
@@ -785,7 +791,7 @@ fn each_sign_in_hears_only_its_own_changes() {
 }
 
 async fn headless(api: &Server) -> Auth {
-    let mut auth = Auth::new(api.transport.clone(), None);
+    let mut auth = Auth::isolated(api.transport.clone());
     auth.authenticate(read_token(TOKEN.as_bytes()).unwrap(), None)
         .await
         .unwrap();
