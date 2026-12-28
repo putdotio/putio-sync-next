@@ -614,25 +614,34 @@ impl Downloads {
         if found.is_empty() {
             return;
         }
-        let mut parents = vec![(BTreeSet::new(), BTreeSet::new()); self.pairs.len()];
+        let mut parents = vec![(Some(BTreeSet::new()), BTreeSet::new()); self.pairs.len()];
         let placed = |&(id, parent): &(u64, Option<u64>)| {
             let mut placed = false;
             for ((folders, files), pair) in parents.iter_mut().zip(self.pairs.values()) {
+                let root = pair.settings.remote;
+                if id == root {
+                    return false;
+                }
                 let Some(source) = &pair.source else { continue };
                 let known = &source.catalog;
-                let inside = |&folder: &u64| known.can_list(pair.settings.remote, folder);
-                if known.holds(id) {
-                    let Some(current) = known.file_parent(id).filter(inside) else {
+                let inside = |&folder: &u64| known.can_list(root, folder);
+                let current = known.file_parent(id).filter(inside);
+                let destination = parent.filter(inside);
+                if known.holds(id) && current.is_none() {
+                    if !inside(&id) || destination.is_none_or(|to| to == id || known.inside(id, to))
+                    {
                         return false;
-                    };
-                    folders.insert(current);
-                    files.insert(id);
-                    placed |= parent.is_none();
+                    }
+                    // A folder move changes descendant paths throughout this pair.
+                    *folders = None;
                 }
-                if let Some(folder) = parent.filter(inside) {
-                    folders.insert(folder);
+                if current.is_some() || destination.is_some() {
+                    if let Some(folders) = folders {
+                        folders.extend(current);
+                        folders.extend(destination);
+                    }
                     files.insert(id);
-                    placed = true;
+                    placed |= parent.is_none() || destination.is_some();
                 }
             }
             placed
@@ -645,8 +654,8 @@ impl Downloads {
             } else if everything {
                 let named = found.items.iter().map(|&(id, _)| id).collect();
                 pair.hint.note_files(now, None, named);
-            } else if !folders.is_empty() {
-                pair.hint.note_files(now, Some(folders), files);
+            } else if !files.is_empty() {
+                pair.hint.note_files(now, folders, files);
             }
         }
     }

@@ -743,6 +743,44 @@ fn a_file_created_in_a_nested_child_lists_only_that_child() -> io::Result<()> {
 }
 
 #[test]
+fn a_subfolder_move_checks_only_its_pair_until_it_crosses_pairs() -> io::Result<()> {
+    let mut library = Library::new(31);
+    let [films, shows] = ["Films", "Shows"].map(|name| {
+        let folder = library.folder(0, name);
+        library.file(folder, "first.mkv", 1000);
+        folder
+    });
+    let clips = library.folder(films, "Clips");
+    let archive = library.folder(films, "Archive");
+    let case = Case::start(Lab::new(DAEMON, library)?, [films, shows])?;
+    let cloud = &case.lab.cloud;
+    cloud.library(|library| {
+        library.file(clips, "new.mkv", 1000);
+        library.move_to(clips, archive)
+    })?;
+    let value = format!(r#"{{"id":{clips},"parent_id":{archive},"old_parent_id":{films}}}"#);
+    cloud.tell(message("file_move", &value));
+    case.arrives(0, "Archive/Clips/new.mkv")?;
+    assert!(!case.locals[0].join("Clips/new.mkv").try_exists()?);
+    assert_eq!(
+        listings(&case.lab),
+        BTreeMap::from([(0, 1), (films, 1), (clips, 1), (archive, 1)])
+    );
+
+    cloud.library(|library| library.move_to(clips, shows))?;
+    case.add(0, "after.mkv");
+    let value = format!(r#"{{"id":{clips},"parent_id":{shows}}}"#);
+    cloud.tell(message("file_move", &value));
+    case.arrives(0, "after.mkv")?;
+    case.arrives(1, "Clips/new.mkv")?;
+    assert_eq!(
+        listings(&case.lab),
+        BTreeMap::from([(0, 2), (films, 1), (shows, 1), (clips, 1), (archive, 1)])
+    );
+    Ok(())
+}
+
+#[test]
 fn moving_an_ancestor_while_downloading_keeps_the_old_path_private() -> io::Result<()> {
     let nested = Nested::new()?;
     let cloud = &nested.lab.cloud;

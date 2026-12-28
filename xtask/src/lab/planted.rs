@@ -2212,6 +2212,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: CALM,
+        name: "a subfolder move lists unrelated pairs",
+        file: DOWNLOADS,
+        from: "*folders = None;",
+        to: "return false;",
+        catch: Catch::Test("events", "a_subfolder_move_checks_only_its_pair_until_it_crosses_pairs"),
+    },
+    Bug {
+        breaks: CALM,
         name: "a nested hint lists the whole pair",
         file: DOWNLOADS,
         from: "pair.check > start && pair.checks.failures == 0",
