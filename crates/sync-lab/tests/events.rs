@@ -688,6 +688,7 @@ fn a_targeted_listing_counts_the_whole_pair_and_only_stops_that_pair() -> io::Re
                 vec![library.file(new, "a", 1000)]
             }
         });
+        let (retry, release) = cloud.hold_listing(0);
         created(new, extra[0]);
         wait("pair did not stop", || {
             assert!(!case.locals[0].join("New/a").exists());
@@ -697,7 +698,12 @@ fn a_targeted_listing_counts_the_whole_pair_and_only_stops_that_pair() -> io::Re
             assert!(!pair(shows).too_large);
             Ok(pair(films).too_large)
         })?;
-        assert_eq!(listings(&case.lab), BTreeMap::from([(new, 1)]));
+        // Start the full retry of Films before sending the hint for Shows.
+        retry
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)?;
+        assert_eq!(listings(&case.lab), BTreeMap::from([(new, 1), (0, 1)]));
+        drop(release);
         let problems = case.daemon.call(Command::Problems { account: ACCOUNT })?;
         let problems = problems.folders.unwrap().problems.unwrap().items;
         assert_eq!(problems.len(), 1);
@@ -709,7 +715,7 @@ fn a_targeted_listing_counts_the_whole_pair_and_only_stops_that_pair() -> io::Re
         assert_eq!(fs::read(case.locals[0].join("New/ok"))?, before);
         created(shows, case.add(1, "next"));
         case.arrives(1, "next")?;
-        assert_eq!(listings(&case.lab), BTreeMap::from([(shows, 1)]));
+        assert!(!case.locals[0].join("New/a").exists());
         cloud.library(|library| {
             for id in extra {
                 library.remove(id)?;
@@ -718,9 +724,18 @@ fn a_targeted_listing_counts_the_whole_pair_and_only_stops_that_pair() -> io::Re
         })?;
         case.arrives(0, "New/up")?;
         assert_eq!(fs::read(case.locals[0].join("New/up"))?, before);
+        let mut counts = listings(&case.lab);
+        let attempts = counts.remove(&films).unwrap();
+        assert!((2..=4).contains(&attempts), "{counts:?}");
+        // A failed listing of New can cancel the parallel request for Old.
+        let siblings = counts.remove(&old).unwrap();
+        assert!(
+            (1..=attempts).contains(&siblings),
+            "{siblings} of {attempts}"
+        );
         assert_eq!(
-            listings(&case.lab),
-            BTreeMap::from([(0, 1), (films, 1), (new, 1), (old, 1)])
+            counts,
+            BTreeMap::from([(0, attempts - 1), (new, attempts), (shows, 1)])
         );
         assert_eq!(case.daemon.call(Command::Snapshot)?.problems, 0);
     }
