@@ -613,6 +613,16 @@ fn other_folders_change_while_a_drive_is_away_and_after_it_comes_back() -> io::R
 #[test]
 #[ignore = "mounts drives with sudo"]
 fn a_new_mount_folder_after_a_restart_leaves_other_drives_available() -> io::Result<()> {
+    mount_folder(false)
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn a_missing_bind_mount_can_hide_a_second_drive() -> io::Result<()> {
+    mount_folder(true)
+}
+
+fn mount_folder(same_volume: bool) -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let base = temp.path().canonicalize()?;
     let volatile = base.join("run");
@@ -623,7 +633,12 @@ fn a_new_mount_folder_after_a_restart_leaves_other_drives_available() -> io::Res
         root(&["mount", "-t", "tmpfs", "-o", "mode=777", "tmpfs", text(&at)])?;
         Ok(Mount { at, device: None })
     };
+    let source = base.join("outer");
     let start = || -> io::Result<Mount> {
+        if same_volume {
+            fs::create_dir_all(&source)?;
+            return bind(&source, &volatile);
+        }
         root(&[
             "mount",
             "-t",
@@ -665,7 +680,7 @@ fn a_new_mount_folder_after_a_restart_leaves_other_drives_available() -> io::Res
 
     let _run = start()?;
     let _second = connect("second")?;
-    fs::create_dir(mounts.join("first"))?;
+    fs::create_dir_all(mounts.join("first"))?;
     let daemon = lab.headless(&lab.cloud.token())?;
     let hidden = ask(&daemon, shows, &mounts.join("first/shows"))?;
     assert!(

@@ -1164,7 +1164,9 @@ impl Root {
             for (at, (old, now)) in saved.parents.iter().zip(&parents).enumerate().skip(1) {
                 mounts_match &= crosses(&saved.parents[at - 1], old)
                     .is_some_and(|was| crosses(&parents[at - 1], now) == Some(was));
+                // A changed inode on the same volume can be a missing bind mount.
                 if mounts_match
+                    && crosses(old, now) == Some(true)
                     && crosses(old, &saved.id) == Some(true)
                     && crosses(now, &self.id) == Some(true)
                 {
