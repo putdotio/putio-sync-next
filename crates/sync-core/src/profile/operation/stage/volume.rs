@@ -104,6 +104,33 @@ impl Pair {
         self.private_path(&result?)
     }
 
+    // Captured from earlier_intent_cannot_stream_during_a_pending_install at
+    // 29ad5135. Only the folder and private staging identities vary per run.
+    fn captured_intent(&self, profile: &mut Profile, request: &str) -> io::Result<Operation> {
+        let settings = Profile::saved_settings(&profile.active, 7)?;
+        let (root, dir) = profile.bindings.open(&self.root, &settings, 7, "films")?;
+        let mut op: Operation = serde_json::from_value(serde_json::json!({
+            "id": request,
+            "directory": {"account": 7, "pair": "films", "root_marker": root.marker, "parent": 0},
+            "identity": root.key()?,
+            "subfolder": null,
+            "mapping": {"id": 42, "remote": "film.bin", "local": "film.bin"},
+            "outcome": "Intent", "retry": null, "download": "Explicit",
+            "revision": 2, "baseline": 0,
+            "local": [79,83,205,161,140,43,170,12,3,84,187,95,154,62,203,229,
+                      237,18,171,77,142,17,186,135,60,47,17,22,18,2,185,69],
+            "remote": [60,116,166,169,13,197,224,80,141,208,108,173,210,189,112,148,
+                       88,109,214,178,73,129,208,227,209,100,118,120,219,207,212,8],
+            "content": {"size": 3, "crc32": 891_568_578},
+            "change": "Create",
+        }))?;
+        OTHER_DEVICE.set(true);
+        let scratch = profile.prepare_scratch(&mut op, &dir);
+        OTHER_DEVICE.set(false);
+        scratch?;
+        Ok(op)
+    }
+
     fn private_path(&self, op: &Operation) -> io::Result<PathBuf> {
         let path = self.local.join(op.staging.as_ref().unwrap().name());
         let metadata = fs::metadata(&path)?;
@@ -532,10 +559,36 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
 #[test]
 fn earlier_intent_cannot_stream_during_a_pending_install() -> io::Result<()> {
     let pair = Pair::new(false)?;
-    pair.manual(FIRST, b"abc")?;
-    pair.manual(SECOND, b"abc")?;
+    let scratch = pair.manual(FIRST, b"abc")?;
+    assert_eq!(pair.manual(SECOND, b"abc")?, scratch);
+    let mut profile = Profile::open(&pair.root)?;
+    for id in [FIRST, SECOND] {
+        let prepared = profile.operation(7, id)?;
+        assert_eq!(pair.captured_intent(&mut profile, id)?, prepared);
+    }
+    drop(profile);
+    check_pending_install(pair, scratch)
+}
+
+#[test]
+fn saved_intent_cannot_stream_during_a_pending_install() -> io::Result<()> {
+    let pair = Pair::new(false)?;
+    let mut profile = Profile::open(&pair.root)?;
+    let first = pair.captured_intent(&mut profile, FIRST)?;
+    let scratch = pair.private_path(&first)?;
+    profile.journal.insert(&first)?;
+    let second = pair.captured_intent(&mut profile, SECOND)?;
+    assert_eq!(pair.private_path(&second)?, scratch);
+    profile.journal.insert(&second)?;
+    drop(profile);
+    check_pending_install(pair, scratch)
+}
+
+fn check_pending_install(pair: Pair, scratch: PathBuf) -> io::Result<()> {
     pair.step(FIRST, b"abc", Goal::Stage)?;
     pair.step(FIRST, b"abc", Goal::Verify)?;
+    let stage = scratch.join(format!("{FIRST}.stage"));
+    let inode = stage.metadata()?.ino();
     let interrupted = Profile::open(&pair.root)?.advance(
         7,
         FIRST,
@@ -561,8 +614,13 @@ fn earlier_intent_cannot_stream_during_a_pending_install() -> io::Result<()> {
     );
     assert!(result.unwrap_err().to_string().contains(FIRST));
     assert_eq!(profile.operation(7, SECOND)?.outcome, Outcome::Intent);
+    assert!(!scratch.join(format!("{SECOND}.stage")).try_exists()?);
+    assert!(!pair.target.try_exists()?);
+    assert_eq!(stage.metadata()?.ino(), inode);
+    assert_eq!(fs::read(stage)?, b"abc");
     drop(profile);
     pair.step(FIRST, b"abc", Goal::Commit)?;
+    assert_eq!(pair.target.metadata()?.ino(), inode);
     assert_eq!(fs::read(pair.target)?, b"abc");
     Ok(())
 }
@@ -629,6 +687,9 @@ fn profile_stages_keep_the_claim_when_bytes_change_at_install() -> io::Result<()
                     error.to_string(),
                     format!("File already reserved. Inspect request {second} before retrying.")
                 );
+                assert!(Profile::open(&pair.root)?.operation(7, THIRD).is_err());
+                assert!(!pair.target.try_exists()?);
+                assert_eq!(fs::read(&stage)?, b"bad");
             } else {
                 let error = error.downcast::<Unattended>().unwrap();
                 assert!(error.cause.get_ref().unwrap().is::<Stale>());
