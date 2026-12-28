@@ -283,7 +283,7 @@ impl Stamp {
 
     /// How long until a further change must get another stamp. Some drives keep only
     /// every second second.
-    pub(super) fn unsettled(&self) -> Duration {
+    pub(crate) fn unsettled(&self) -> Duration {
         let whole = |time: i64| time % 1_000_000_000 == 0;
         let step = if whole(self.modified) && whole(self.changed) {
             Duration::from_secs(2)
