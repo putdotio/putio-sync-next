@@ -1252,6 +1252,48 @@ enum SaveOrder {
     AfterVerification,
 }
 
+const SIBLINGS: &[(&str, u64, &str, &[u8])] =
+    &[(SECOND, 4, "other", b"next"), (THIRD, 6, "third", b"last")];
+
+fn save_siblings(
+    db: &Connection,
+    first: &str,
+    mut record: serde_json::Value,
+    siblings: &[(&str, u64, &str, &[u8])],
+) -> io::Result<()> {
+    assert_eq!(record["id"], first);
+    assert_eq!(record["download"], "Rescan");
+    assert_eq!(record["mapping"]["id"], 2);
+    assert_eq!(record["change"], "Create");
+    db.execute(
+        "CREATE TEMP TABLE saved AS SELECT * FROM operations WHERE id=?1",
+        [first],
+    )
+    .unwrap();
+    record["download"] = "Explicit".into();
+    record["outcome"] = "Intent".into();
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("streamed");
+    fields.remove("unpublished");
+    for &(request, id, name, bytes) in siblings {
+        record["id"] = request.into();
+        record["mapping"] = serde_json::json!({"id": id, "remote": name, "local": name});
+        record["content"] = serde_json::to_value(sync_core::planner::Version::of(bytes))?;
+        assert_eq!(
+            db.execute(
+                "INSERT INTO operations (id,scope,data,ambiguous,reserved,account,updated)
+                 SELECT ?1,scope,?2,0,?3,account,cursor+1 FROM saved, runtime",
+                rusqlite::params![request, serde_json::to_vec(&record)?, bytes.len()],
+            )
+            .unwrap(),
+            1
+        );
+        db.execute("UPDATE runtime SET cursor=cursor+1", [])
+            .unwrap();
+    }
+    Ok(())
+}
+
 // Keep the automatic data unchanged while the daemon advances the historical manual intents.
 fn saved_overlap(
     case: &Case,
@@ -1270,44 +1312,13 @@ fn saved_overlap(
         .unwrap()
     };
     let original = data(first);
-    let mut record: serde_json::Value = serde_json::from_slice(&original)?;
-    assert_eq!(record["id"], first);
-    assert_eq!(record["download"], "Rescan");
-    assert_eq!(record["mapping"]["id"], 2);
-    assert_eq!(record["change"], "Create");
-    db.execute(
-        "CREATE TEMP TABLE saved AS SELECT * FROM operations WHERE id=?1",
-        [first],
-    )
-    .unwrap();
+    let siblings = &SIBLINGS[..if third { 2 } else { 1 }];
+    save_siblings(&db, first, serde_json::from_slice(&original)?, siblings)?;
     assert_eq!(
         db.execute("DELETE FROM operations WHERE id=?1", [first])
             .unwrap(),
         1
     );
-    record["download"] = "Explicit".into();
-    record["outcome"] = "Intent".into();
-    let fields = record.as_object_mut().unwrap();
-    fields.remove("streamed");
-    fields.remove("unpublished");
-    let siblings = [(SECOND, 4, "other", b"next"), (THIRD, 6, "third", b"last")];
-    let siblings = &siblings[..if third { 2 } else { 1 }];
-    for &(request, id, name, bytes) in siblings {
-        record["id"] = request.into();
-        record["mapping"] = serde_json::json!({"id": id, "remote": name, "local": name});
-        record["content"] = serde_json::to_value(sync_core::planner::Version::of(bytes))?;
-        assert_eq!(
-            db.execute(
-                "INSERT INTO operations (id,scope,data,ambiguous,reserved,account,updated)
-                 SELECT ?1,scope,?2,0,?3,account,cursor+1 FROM saved, runtime",
-                rusqlite::params![request, serde_json::to_vec(&record)?, bytes.len()],
-            )
-            .unwrap(),
-            1
-        );
-        db.execute("UPDATE runtime SET cursor=cursor+1", [])
-            .unwrap();
-    }
     let owner = case.start()?;
     for &(request, _, _, bytes) in siblings {
         verify_saved(case, request, bytes)?;
@@ -1736,12 +1747,55 @@ fn reused_stage_inode(installed: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn verified_sibling(case: &Case, owner: Owner, first: &str, version: &[u8]) -> io::Result<Owner> {
+    use sha2::{Digest, Sha256};
+    use sync_core::planner::{Kind, Local, Remote, Verified, Version};
+
+    drop(owner);
+    let (request, id, name, bytes) = SIBLINGS[0];
+    let files = [(2, MOVIE, version), (id, name, bytes)];
+    case.files(&files)?;
+    let db = Connection::open(case.root.join("runtime.sqlite")).unwrap();
+    let (data, baseline): (Vec<u8>, u64) = db
+        .query_row(
+            "SELECT data,revision FROM operations JOIN directories USING(scope) WHERE id=?1",
+            [first],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&data)?;
+    // Explicit requests pin the baseline and both directory listings at preparation.
+    let remote = files.map(|(id, name, bytes)| Remote {
+        id,
+        name: name.into(),
+        kind: Kind::File(Some(Version::of(bytes))),
+    });
+    let local = case.local.join(MOVIE);
+    let mut entries = Vec::new();
+    if local.try_exists()? {
+        entries.push(Local {
+            name: MOVIE.into(),
+            identity: Some(local.metadata()?.ino()),
+            kind: Kind::File(Some(Verified::of(&fs::read(local)?))),
+        });
+    }
+    record["baseline"] = baseline.into();
+    let remote = std::collections::BTreeMap::from([(1, remote)]);
+    let digest = |bytes: Vec<u8>| serde_json::to_value(Sha256::digest(bytes).as_slice());
+    record["local"] = digest(serde_json::to_vec(&entries)?)?;
+    record["remote"] = digest(serde_json::to_vec(&remote)?)?;
+    save_siblings(&db, first, record, &SIBLINGS[..1])?;
+    let owner = case.start()?;
+    verify_saved(case, request, bytes)?;
+    Ok(owner)
+}
+
 #[test]
 fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result<()> {
     for remembered in [false, true] {
         let case = Case::new()?;
         let owner = case.pair()?;
-        first_download(&case)?;
+        let first = first_download(&case)?;
         let target = case.local.join(MOVIE);
         let original = fs::File::open(&target)?;
         fs::remove_file(&target)?;
@@ -1751,8 +1805,7 @@ fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result
         } else {
             b"old"
         };
-        case.files(&[(2, MOVIE, version), (4, "other", b"next")])?;
-        case.verify(SECOND, 4)?;
+        let owner = verified_sibling(&case, owner, &first, version)?;
         assert_ne!(
             original.metadata()?.ino(),
             case.root.join(format!("{SECOND}.stage")).metadata()?.ino()
@@ -1780,10 +1833,9 @@ fn removal_and_redownload_wait_for_an_unrelated_verified_request() -> io::Result
 #[test]
 fn rescan_does_not_stale_an_unrelated_verified_request() -> io::Result<()> {
     let case = Case::new()?;
-    let _owner = case.pair()?;
-    first_download(&case)?;
-    case.files(&[(2, MOVIE, b"new"), (4, "other", b"next")])?;
-    case.verify(SECOND, 4)?;
+    let owner = case.pair()?;
+    let first = first_download(&case)?;
+    let _owner = verified_sibling(&case, owner, &first, b"new")?;
     let cursor = case.call(Command::Snapshot)?.cursor;
     assert_eq!(case.call(rescan(2))?.cursor, cursor);
     assert_eq!(fs::read(case.local.join(MOVIE))?, b"old");
