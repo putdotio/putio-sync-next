@@ -461,13 +461,13 @@ fn the_login_manager_cannot_start_a_replacement_profile() -> io::Result<()> {
     let socket = profile.join(sync_client::SOCKET);
     let base = working(&sync, "");
     let old = format!(
-        " start) touch '{}'; '{}' '{}' --background > /dev/null 2>&1 &;;",
+        " start) touch '{}'; mask=$(sed -n 's/^UMask=//p' \"$HOME/.config/systemd/user/io.put.sync.lab.service\" 2>/dev/null); [ -n \"$mask\" ] && umask \"$mask\"; '{}' '{}' --background > /dev/null 2>&1 &;;",
         active.display(),
         program.display(),
         profile.display()
     );
     let started = format!(
-        " start) touch '{}'; '{}' '{}' --background > /dev/null 2>&1 & child=$!; i=0; while [ $i -lt 100 ] && kill -0 $child 2>/dev/null; do [ -S '{}' ] && break; i=$((i+1)); sleep 0.01; done;;",
+        " start) touch '{}'; mask=$(sed -n 's/^UMask=//p' \"$HOME/.config/systemd/user/io.put.sync.lab.service\" 2>/dev/null); [ -n \"$mask\" ] && umask \"$mask\"; '{}' '{}' --background > /dev/null 2>&1 & child=$!; i=0; while [ $i -lt 100 ] && kill -0 $child 2>/dev/null; do [ -S '{}' ] && break; i=$((i+1)); sleep 0.01; done;;",
         active.display(),
         program.display(),
         profile.display(),
@@ -742,7 +742,7 @@ fn working(sync: &Installed, before: &str) -> String {
         " is-active) [ -e '{active}' ] && echo active || {{ echo inactive; exit 3; }};;
  enable) {before}
   echo enable >> '{active}-calls'; mkdir -p '{wants}'; ln -sf ../unit '{wants}/{link}';;
- start) touch '{active}'; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
+ start) touch '{active}'; mask=$(sed -n 's/^UMask=//p' \"$HOME/.config/systemd/user/io.put.sync.lab.service\" 2>/dev/null); [ -n \"$mask\" ] && umask \"$mask\"; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
     )
 }
 
@@ -1002,6 +1002,41 @@ fn a_promise_outlives_a_start_in_another_session() -> io::Result<()> {
     let broken = sync.home.path().join("broken");
     fs::write(&broken, "")?;
     sync.kill()?;
+    let started = start("unix:path=/tmp/dbus-own")?;
+    assert_eq!(started, done(&format!("Sync is running. {CLOSE}{OWN}")));
+    fs::remove_file(broken)?;
+    sync.kill()?;
+    let started = start("unix:path=/run/bus")?;
+    assert_eq!(started, done(&format!("Sync is running.\n{ENDS}")));
+    let state = state(&sync, &systemd)?;
+    assert_eq!(state, ON);
+    Ok(())
+}
+
+#[test]
+fn a_promise_outlives_a_start_after_a_peer_vanishes() -> io::Result<()> {
+    let (sync, _) = signed_in(63, 10)?;
+    let systemd = on_a_bus(&sync);
+    let kill = at(&working(&sync, ""), "enable", "kill -s KILL $PPID; exit 1");
+    let killed = with_systemd(&sync, &kill, &["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!(killed.code, None, "{killed:?}");
+    let start = |bus: &str| {
+        // systemd cannot start its service either, so the client does.
+        let systemd = systemd.replace(" start)", " start) [ -e \"$HOME/broken\" ] && exit 1;");
+        answer(
+            command(&sync, &systemd, &["start"])?
+                .env(BUS, bus)
+                .spawn()?,
+        )
+    };
+    let broken = sync.home.path().join("broken");
+    fs::write(&broken, "")?;
+    sync.kill()?;
+    // The listener belongs to a parent that exits before the connection is
+    // accepted, so start sees a peer that is already gone.
+    let mut ghost = sync.command("putio-sync");
+    ghost.arg("other-version").arg(sync.profile()).arg("vanish");
+    assert_eq!(answer(ghost.spawn()?)?.code, Some(0));
     let started = start("unix:path=/tmp/dbus-own")?;
     assert_eq!(started, done(&format!("Sync is running. {CLOSE}{OWN}")));
     fs::remove_file(broken)?;
