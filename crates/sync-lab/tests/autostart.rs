@@ -384,6 +384,102 @@ fn handover_keeps_a_more_restrictive_daemon_umask() -> io::Result<()> {
 }
 
 #[test]
+fn a_handover_stops_when_the_profile_changes_during_the_stopped_check() -> io::Result<()> {
+    let sync = installed(100)?;
+    let parked = allowed_profile(&sync)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    let (moved, _) = swap_on_daemon_call(&sync, "--is-stopped", 2, &parked)?;
+    let systemd = working(&sync, "");
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert!(
+        !sync.root.join("active").exists(),
+        "the login manager started Sync"
+    );
+    assert_eq!(fs::read(sync.profile().join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&sync.profile())?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_login_manager_cannot_start_a_replacement_profile() -> io::Result<()> {
+    let sync = installed(101)?;
+    let parked = allowed_profile(&sync)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let swapped = sync.root.join("swapped");
+    let swap = format!(
+        "touch '{}'; mv '{}' '{}'; mv '{}' '{}'",
+        swapped.display(),
+        profile.display(),
+        moved.display(),
+        parked.display(),
+        profile.display()
+    );
+    let active = sync.root.join("active");
+    let program = sync.root.join("sync-daemon");
+    let socket = profile.join(sync_client::SOCKET);
+    let base = working(&sync, "");
+    let old = format!(
+        " start) touch '{}'; '{}' '{}' --background > /dev/null 2>&1 &;;",
+        active.display(),
+        program.display(),
+        profile.display()
+    );
+    let started = format!(
+        " start) touch '{}'; '{}' '{}' --background > /dev/null 2>&1 & child=$!; i=0; while [ $i -lt 100 ] && kill -0 $child 2>/dev/null; do [ -S '{}' ] && break; i=$((i+1)); sleep 0.01; done;;",
+        active.display(),
+        program.display(),
+        profile.display(),
+        socket.display()
+    );
+    let base = base.replace(&old, &started);
+    assert_ne!(base, working(&sync, ""), "the start case changed");
+    let systemd = at(&base, "start", &swap);
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert!(swapped.exists());
+    assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&profile)?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_handover_keeps_its_pin_before_recovery_side_effects() -> io::Result<()> {
+    let sync = installed(102)?;
+    let parked = allowed_profile(&sync)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    let (moved, _) = swap_on_daemon_call(&sync, "--is-stopped", 1, &parked)?;
+    let systemd = working(&sync, "");
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert!(unit(&sync).exists(), "recovery removed the login service");
+    assert!(!sync.root.join("active").exists(), "recovery started Sync");
+    assert_eq!(fs::read(sync.profile().join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&sync.profile())?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn another_registration_cannot_relax_a_pending_umask() -> io::Result<()> {
     let sync = installed(39)?;
     let cases = working(&sync, "");
@@ -520,6 +616,61 @@ fn working(sync: &Installed, before: &str) -> String {
   echo enable >> '{active}-calls'; mkdir -p '{wants}'; ln -sf ../unit '{wants}/{link}';;
  start) touch '{active}'; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
     )
+}
+
+fn saved_stopped(profile: &Path) -> io::Result<bool> {
+    let db =
+        rusqlite::Connection::open(profile.join("runtime.sqlite")).map_err(io::Error::other)?;
+    db.query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
+        .map_err(io::Error::other)
+}
+
+fn allowed_profile(sync: &Installed) -> io::Result<PathBuf> {
+    let profile = sync.profile();
+    let parked = profile.with_extension("parked");
+    sync.start()?;
+    sync.kill()?;
+    assert!(!saved_stopped(&profile)?);
+    fs::rename(&profile, &parked)?;
+    Ok(parked)
+}
+
+fn swap_on_daemon_call(
+    sync: &Installed,
+    flag: &str,
+    call: u32,
+    parked: &Path,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("sync-daemon-real");
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let swapped = sync.root.join("swapped");
+    let calls = sync.root.join("flag-calls");
+    let (profile_text, moved_text, parked_text, swapped_text, calls_text, real_text) = (
+        profile.display().to_string(),
+        moved.display().to_string(),
+        parked.display().to_string(),
+        swapped.display().to_string(),
+        calls.display().to_string(),
+        real.display().to_string(),
+    );
+    fs::rename(&program, &real)?;
+    script(
+        &program,
+        &format!(
+            "if [ \"$2\" = '{flag}' ]; then\n             n=0\n             [ -f '{calls_text}' ] && n=$(cat '{calls_text}')\n             n=$((n+1))\n             echo \"$n\" > '{calls_text}'\n             if [ \"$n\" = {call} ] && [ ! -e '{swapped_text}' ]; then\n             touch '{swapped_text}'\n             mv '{profile_text}' '{moved_text}'\n             mv '{parked_text}' '{profile_text}'\n             fi\n             fi\n             exec '{real_text}' \"$@\""
+        ),
+    )?;
+    Ok((moved, real))
+}
+
+fn launch_guard(sync: &Installed) -> PathBuf {
+    let profile = sync.profile();
+    let mut name = std::ffi::OsString::from(".");
+    name.push(profile.file_name().unwrap_or_default());
+    name.push(".launch");
+    profile.with_file_name(name)
 }
 
 /// A signed-in Sync, and `/Movies` and `/Music` on put.io with one file each.

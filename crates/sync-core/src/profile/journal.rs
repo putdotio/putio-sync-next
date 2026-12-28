@@ -624,7 +624,7 @@ fn saved_stop_checked(
         return Err(io::ErrorKind::NotFound.into());
     }
     let pending = pending_stop(owner)?;
-    if pending {
+    if pending || pin.is_some() {
         check_identity(&db, root, owner)?;
     }
     match change {

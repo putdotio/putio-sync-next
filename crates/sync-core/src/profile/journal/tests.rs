@@ -702,6 +702,31 @@ fn mark_stop_holds_exclusive_ownership_while_it_marks() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_pinned_saved_stop_requires_the_database_identity() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = profile()?;
+    let profile_meta = fs::metadata(dir.path())?;
+    let lock_meta = fs::metadata(dir.path().join("owner.lock"))?;
+    let pin = crate::profile::ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    assert!(!super::saved_stop_pinned(dir.path(), pin, None)?);
+    super::saved_stop_pinned(dir.path(), pin, Some(true))?;
+    assert!(super::saved_stop_pinned(dir.path(), pin, None)?);
+    database(dir.path())
+        .execute("UPDATE runtime SET id=?1", [SECOND])
+        .unwrap();
+    assert!(
+        super::saved_stop_pinned(dir.path(), pin, None).is_err(),
+        "a pinned profile accepted another database"
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn mark_stop_marks_when_the_old_owner_exits_before_the_contention_check() -> io::Result<()> {

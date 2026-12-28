@@ -13,7 +13,7 @@ use std::process::exit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile};
+use sync_client::{LOG, OWNED, REFUSED, SOCKET, STOPPED, UNUSED, check_profile, launch_pin};
 use sync_core::profile::{
     MarkStop, ProfilePin, check_pin, lasting, mark_stop, refusal, save_stop, save_stop_pinned,
     saved_stop, saved_stop_pinned, verify_stop,
@@ -93,11 +93,38 @@ fn state_pin() -> io::Result<Option<ProfilePin>> {
 
 const LONGEST: u64 = 1024 * 1024;
 
+fn check_launch(root: &Path, pin: Option<ProfilePin>, managed: bool) -> io::Result<bool> {
+    let Some(pin) = pin else {
+        return Ok(true);
+    };
+    match check_pin(root, pin) {
+        Ok(()) => Ok(true),
+        Err(error) if managed => {
+            eprintln!("{REFUSED}{}", refusal(root, &error).text);
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()> {
-    let pin = match flag.to_str() {
+    let env_pin = match flag.to_str() {
         Some("--background" | "--is-stopped" | "--set-stopped" | "--clear-stopped") => state_pin()?,
         _ => None,
     };
+    let background = flag.to_str() == Some("--background");
+    let guard_pin = if background && env_pin.is_none() {
+        launch_pin(root)?.map(|pin| ProfilePin {
+            profile_dev: pin.profile_dev,
+            profile_ino: pin.profile_ino,
+            lock_dev: pin.lock_dev,
+            lock_ino: pin.lock_ino,
+        })
+    } else {
+        None
+    };
+    let pin = env_pin.or(guard_pin);
+    let managed = background && env_pin.is_none() && pin.is_some();
     if flag != "--background"
         && flag != "--mark-stopped"
         && flag != "--verify-owner"
@@ -107,8 +134,8 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
     }
     let result = match flag.to_str() {
         Some("--background") => {
-            if let Some(pin) = pin {
-                check_pin(root, pin)?;
+            if !check_launch(root, pin, managed)? {
+                return Ok(());
             }
             // Leave the terminal of the client. The login service already gives a session.
             let _ = rustix::process::setsid();
@@ -124,8 +151,8 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
                     Ok(())
                 }
                 Ok(false) => {
-                    if let Some(pin) = pin {
-                        check_pin(root, pin)?;
+                    if !check_launch(root, pin, managed)? {
+                        return Ok(());
                     }
                     open(root, network, Mode::Background(log))
                 }

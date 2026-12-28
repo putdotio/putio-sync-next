@@ -20,9 +20,10 @@ pub const LOGIN_OFF: &str = "login.off";
 pub const LOGIN_PROMISED: &str = "login.promised";
 #[cfg(unix)]
 pub use unix::{
-    Ending, LOG, NO_PIDFD_OPEN, NO_PIDFD_SIGNAL, OLD_KERNEL, OWNED, PATIENCE, Peer, REFUSED,
-    Responder, SIGNAL_FAILURE, SIGNAL_GONE, SOCKET, STOPPED, Told, UNUSED, call, call_or_end,
-    call_with_progress, check_profile, process, received, request, respond,
+    Ending, LOG, LaunchGuard, LaunchPin, NO_PIDFD_OPEN, NO_PIDFD_SIGNAL, OLD_KERNEL, OWNED,
+    PATIENCE, Peer, REFUSED, Responder, SIGNAL_FAILURE, SIGNAL_GONE, SOCKET, STOPPED, Told, UNUSED,
+    call, call_or_end, call_with_progress, check_profile, guard_launch, launch_pin, process,
+    received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -448,15 +449,16 @@ mod unix {
     use super::{Command, Reply, Snapshot, wire};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::unistd::geteuid;
-    use std::fs;
-    use std::io::{self, Read};
+    use std::ffi::OsString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Read, Write};
     use std::os::fd::AsFd;
     #[cfg(target_os = "linux")]
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-    #[cfg(target_os = "linux")]
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::{fs::MetadataExt, net::UnixStream};
-    use std::path::Path;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
     use wire::send;
 
@@ -537,6 +539,177 @@ mod unix {
         Err(io::Error::other(format!(
             "Sync cannot use the folder \"{path}\". {why}"
         )))
+    }
+
+    /// The profile folder and owner lock tied to a handover into the login service.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LaunchPin {
+        pub profile_dev: u64,
+        pub profile_ino: u64,
+        pub lock_dev: u64,
+        pub lock_ino: u64,
+    }
+
+    /// A launch the login service must not start in another profile.
+    pub struct LaunchGuard {
+        path: PathBuf,
+        inode: (u64, u64),
+        keep: bool,
+    }
+
+    fn launch_path(profile: &Path) -> io::Result<PathBuf> {
+        let name = profile
+            .file_name()
+            .ok_or_else(|| io::Error::other("Sync cannot locate the profile for launch."))?;
+        let mut guard = OsString::from(".");
+        guard.push(name);
+        guard.push(".launch");
+        Ok(profile.with_file_name(guard))
+    }
+
+    fn bad_launch() -> io::Error {
+        io::Error::other("Sync could not verify the launch guard.")
+    }
+
+    fn write_pin(pin: LaunchPin) -> String {
+        format!(
+            "{} {} {} {}\n",
+            pin.profile_dev, pin.profile_ino, pin.lock_dev, pin.lock_ino
+        )
+    }
+
+    fn read_pin(file: &mut File) -> io::Result<LaunchPin> {
+        let mut bytes = Vec::new();
+        (&mut *file).take(129).read_to_end(&mut bytes)?;
+        if bytes.len() >= 129 {
+            return Err(bad_launch());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| bad_launch())?;
+        let mut parts = text.split_whitespace();
+        let mut number = || -> io::Result<u64> {
+            parts
+                .next()
+                .ok_or_else(bad_launch)?
+                .parse()
+                .map_err(|_| bad_launch())
+        };
+        let pin = LaunchPin {
+            profile_dev: number()?,
+            profile_ino: number()?,
+            lock_dev: number()?,
+            lock_ino: number()?,
+        };
+        if parts.next().is_some() {
+            return Err(bad_launch());
+        }
+        Ok(pin)
+    }
+
+    fn place_guard(
+        path: &Path,
+        temp: &Path,
+        mut file: File,
+        pin: LaunchPin,
+    ) -> io::Result<LaunchGuard> {
+        file.write_all(write_pin(pin).as_bytes())?;
+        file.sync_all()?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(bad_launch());
+        }
+        fs::rename(temp, path)?;
+        Ok(LaunchGuard {
+            path: path.to_owned(),
+            inode: (meta.dev(), meta.ino()),
+            keep: false,
+        })
+    }
+
+    /// Mark a manager launch as pinned to this profile until the guard is dropped.
+    pub fn guard_launch(profile: &Path, pin: LaunchPin) -> io::Result<LaunchGuard> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = launch_path(profile)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Sync cannot locate the profile for launch."))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("Sync cannot locate the profile for launch."))?;
+        let (temp, file) = loop {
+            let mut temp_name = name.to_os_string();
+            temp_name.push(format!(
+                ".tmp.{}.{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let temp = parent.join(temp_name);
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(&temp)
+            {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
+        };
+        let result = place_guard(&path, &temp, file, pin);
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    /// The pin a manager launch requires. The guard is consumed once read.
+    pub fn launch_pin(profile: &Path) -> io::Result<Option<LaunchPin>> {
+        let path = launch_path(profile)?;
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(bad_launch());
+        }
+        let pin = read_pin(&mut file)?;
+        if let Ok(named) = fs::symlink_metadata(&path)
+            && (named.dev(), named.ino()) == (meta.dev(), meta.ino())
+        {
+            let _ = fs::remove_file(&path);
+        }
+        Ok(Some(pin))
+    }
+
+    impl LaunchGuard {
+        /// Leave the guard for a manager-launched daemon to read and remove.
+        pub fn wait_for_daemon(mut self, wait: std::time::Duration) {
+            let deadline = std::time::Instant::now() + wait;
+            while fs::symlink_metadata(&self.path).is_ok() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            self.keep = true;
+        }
+    }
+
+    impl Drop for LaunchGuard {
+        fn drop(&mut self) {
+            if self.keep {
+                return;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&self.path)
+                && (meta.dev(), meta.ino()) == self.inode
+            {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
     }
 
     fn check_peer(stream: &UnixStream) -> io::Result<()> {

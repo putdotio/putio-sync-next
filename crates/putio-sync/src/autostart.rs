@@ -13,6 +13,7 @@ use std::process::{Command as Process, Stdio};
 use std::sync::{Once, OnceLock};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
+use sync_client::{LaunchGuard, LaunchPin, guard_launch};
 
 /// The lab sets another name, so that its test never changes the service of a user.
 pub static LABEL: OnceLock<&str> = OnceLock::new();
@@ -80,7 +81,6 @@ pub struct Autostart {
     file: PathBuf,
     #[cfg(target_os = "linux")]
     program: String,
-    #[cfg(target_os = "linux")]
     profile: PathBuf,
     text: String,
     user: u32,
@@ -203,7 +203,6 @@ impl Autostart {
             text: manager::text(&program, &text(profile)?),
             #[cfg(target_os = "linux")]
             program,
-            #[cfg(target_os = "linux")]
             profile: profile.to_owned(),
         })
     }
@@ -436,11 +435,29 @@ impl Autostart {
     }
 
     /// On failure the caller launches the daemon with the same permissions.
-    pub(crate) fn launch(&self, handover: Option<Permissions>) -> Result<(), Permissions> {
+    /// A pinned launch keeps the profile tied until the caller sees the service.
+    pub(crate) fn launch(
+        &self,
+        handover: Option<Permissions>,
+        pin: Option<LaunchPin>,
+    ) -> Result<Option<LaunchGuard>, Permissions> {
         let permissions = self.for_launch(handover).map_err(|failure| {
             eprintln!("Warning: {}", failure.text());
             handover.unwrap_or_default().private()
         })?;
+        let guard = match pin {
+            Some(pin) => match guard_launch(&self.profile, pin) {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    eprintln!(
+                        "Warning: Sync cannot verify the profile while starting at login. {}",
+                        reason(&error)
+                    );
+                    return Err(permissions);
+                }
+            },
+            None => None,
+        };
         #[cfg(target_os = "linux")]
         let registered = handover.is_some() && !permissions.upgrade;
         #[cfg(target_os = "macos")]
@@ -449,7 +466,11 @@ impl Autostart {
         if !registered && (!self.repair(Some(permissions)) || !manager::reload()) {
             return Err(permissions);
         }
-        manager::start(self).then_some(()).ok_or(permissions)
+        if manager::start(self) {
+            Ok(guard)
+        } else {
+            Err(permissions)
+        }
     }
 }
 

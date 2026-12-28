@@ -14,8 +14,8 @@ use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{
-    Command, Ending, LOG, OWNED, Peer, REFUSED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call,
-    call_or_end, check_profile, wire,
+    Command, Ending, LOG, LaunchGuard, LaunchPin, OWNED, Peer, REFUSED, Reply, SOCKET, STOPPED,
+    Snapshot, UNUSED, call, call_or_end, check_profile, wire,
 };
 use sync_client::{LOGIN_OFF as TURNED_OFF, LOGIN_PROMISED as PROMISE};
 
@@ -81,6 +81,17 @@ struct StopPin {
     profile_ino: u64,
     lock_dev: u64,
     lock_ino: u64,
+}
+
+impl StopPin {
+    fn launch_pin(self) -> LaunchPin {
+        LaunchPin {
+            profile_dev: self.profile_dev,
+            profile_ino: self.profile_ino,
+            lock_dev: self.lock_dev,
+            lock_ino: self.lock_ino,
+        }
+    }
 }
 
 /// The profile and owner lock opened and tied to the peer before its exchange.
@@ -724,7 +735,15 @@ impl Service {
     }
 
     /// `Ok` when another try can help.
-    fn ended(&self, status: ExitStatus, log: (u64, u64)) -> Result<(), Failure> {
+    fn ended(
+        &self,
+        status: ExitStatus,
+        log: (u64, u64),
+        pin: Option<&StopPin>,
+    ) -> Result<(), Failure> {
+        if let Some(pin) = pin {
+            self.pin_matches(pin)?;
+        }
         if status.code() == Some(OWNED) {
             return Ok(());
         }
@@ -734,7 +753,7 @@ impl Service {
         if status.code() != Some(0) {
             return Err(self.log_says(log));
         }
-        match self.saved("--is-stopped")? {
+        match self.saved_pinned("--is-stopped", pin)? {
             Saved::Stopped => Err(Failure::Failed(Off::Stopped.text())),
             _ => Ok(()),
         }
@@ -932,6 +951,7 @@ impl Service {
         login: &Autostart,
         permissions: Permissions,
         runs: Runs,
+        known: &mut Option<StopPin>,
     ) -> Result<Runs, Failure> {
         if login.running() {
             return Ok(runs);
@@ -967,10 +987,11 @@ impl Service {
             },
             |_, (), _| Ok(()),
         );
+        let pin = pin.into_inner();
+        *known = pin;
         if let Some(failure) = marker.into_inner() {
             return Err(failure);
         }
-        let pin = pin.into_inner();
         match told {
             Ok(told) => match told.reply {
                 Ok(_) => (),
@@ -1037,18 +1058,41 @@ impl Service {
         registered.inspect_err(|_| {
             let _ = self.join_alone(permissions, None);
         })?;
-        self.transfer(&login, permissions, runs).or_else(|mut failure| {
-            if let Ok(Some(login)) = self.login() {
-                // The user stopped Sync in the meantime. That does not end the start at login.
-                if matches!(self.off(), Off::Stopped) {
-                    return Ok(login.runs());
+        let mut pin = None;
+        self.transfer(&login, permissions, runs, &mut pin)
+            .or_else(|mut failure| {
+                if let Some(pin) = pin.as_ref() {
+                    self.pin_matches(pin)?;
                 }
-                failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
-            }
-            // The caller asks whether Sync runs.
-            let _ = self.join_alone(permissions, None);
-            Err(failure)
-        })
+                if let Ok(Some(login)) = self.login() {
+                    if let Some(pin) = pin.as_ref() {
+                        self.pin_matches(pin)?;
+                    }
+                    let stopped = match pin.as_ref() {
+                        Some(pin) => {
+                            matches!(self.saved_pinned("--is-stopped", Some(pin))?, Saved::Stopped)
+                        }
+                        None => matches!(self.off(), Off::Stopped),
+                    };
+                    // The user stopped Sync in the meantime. That does not end the start at login.
+                    if stopped {
+                        return Ok(login.runs());
+                    }
+                    if let Some(pin) = pin.as_ref() {
+                        self.pin_matches(pin)?;
+                    }
+                    failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
+                }
+                if let Some(pin) = pin.as_ref() {
+                    self.pin_matches(pin)?;
+                }
+                // The caller asks whether Sync runs.
+                let _ = self.join_alone(permissions, pin);
+                if let Some(pin) = pin.as_ref() {
+                    self.pin_matches(pin)?;
+                }
+                Err(failure)
+            })
     }
 
     /// Whether the system ends Sync when the user logs out. The last logout can be the end of an
@@ -1070,26 +1114,48 @@ impl Service {
     ) -> Result<Snapshot, Failure> {
         let log = self.log_end();
         let mut launched = false;
+        let mut guard: Option<LaunchGuard> = None;
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
-            if let Some(pin) = pin.as_ref() {
-                self.pin_matches(pin)?;
+            if let Some(pin) = pin.as_ref()
+                && let Err(failure) = self.pin_matches(pin)
+            {
+                if let Some(guard) = guard.take() {
+                    guard.wait_for_daemon(Duration::from_secs(2));
+                }
+                return Err(failure);
             }
             if matches!(
-                self.saved_pinned("--is-stopped", pin.as_ref()),
-                Ok(Saved::Stopped)
+                self.saved_pinned("--is-stopped", pin.as_ref())?,
+                Saved::Stopped
             ) {
                 return Err(Failure::Failed(Off::Stopped.text()));
             }
-            if !launched && let Err(permissions) = login.launch(handover) {
-                return self.join_alone(permissions, pin);
+            if !launched {
+                match login.launch(handover, pin.map(StopPin::launch_pin)) {
+                    Ok(held) => guard = held,
+                    Err(permissions) => return self.join_alone(permissions, pin),
+                }
             }
             launched = true;
             let next = Instant::now() + Duration::from_secs(2);
             while Instant::now() < next {
+                if let Some(pin) = pin.as_ref()
+                    && let Err(failure) = self.pin_matches(pin)
+                {
+                    if let Some(guard) = guard.take() {
+                        guard.wait_for_daemon(Duration::from_secs(2));
+                    }
+                    return Err(failure);
+                }
                 if let Some(snapshot) = self.ask(Command::Snapshot)? {
-                    if let Some(pin) = pin.as_ref() {
-                        self.pin_matches(pin)?;
+                    if let Some(pin) = pin.as_ref()
+                        && let Err(failure) = self.pin_matches(pin)
+                    {
+                        if let Some(guard) = guard.take() {
+                            guard.wait_for_daemon(Duration::from_secs(2));
+                        }
+                        return Err(failure);
                     }
                     return Ok(snapshot);
                 }
@@ -1159,7 +1225,7 @@ impl Service {
                 }
             };
             if let Some(status) = status {
-                self.ended(status, log)?;
+                self.ended(status, log, pin.as_ref())?;
                 child = None;
             }
             thread::sleep(POLL);
