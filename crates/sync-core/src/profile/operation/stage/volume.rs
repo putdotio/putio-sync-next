@@ -90,16 +90,58 @@ impl Pair {
         Ok((op.id, path))
     }
 
-    fn explicit(&self, request: &str, data: &[u8]) -> io::Result<Operation> {
+    // Intents captured from these tests at 29ad5135. Bind them to the
+    // temporary folders, keeping the original listing fingerprints and versions.
+    fn save_intent(&self, request: &str, data: &[u8]) -> io::Result<Operation> {
         let mut profile = Profile::open(&self.root)?;
         let source = self.source(data)?;
-        let revision = profile.current()?.0;
-        profile.prepare_local(&source, revision, "films", 42, request, |_| Ok(()))
+        let poll = profile.poll_file(&source.catalog, "films", Some(42), (false, true))?;
+        let (remote, crc32): ([u8; 32], u32) = match (data, poll.subfolder.is_some()) {
+            (b"abc", true) => (
+                [
+                    75, 172, 238, 227, 106, 16, 228, 53, 183, 0, 27, 191, 12, 233, 253, 119, 119,
+                    206, 47, 140, 249, 202, 34, 65, 240, 11, 120, 148, 13, 22, 185, 49,
+                ],
+                891_568_578,
+            ),
+            (b"abc", false) => (
+                [
+                    60, 116, 166, 169, 13, 197, 224, 80, 141, 208, 108, 173, 210, 189, 112, 148,
+                    88, 109, 214, 178, 73, 129, 208, 227, 209, 100, 118, 120, 219, 207, 212, 8,
+                ],
+                891_568_578,
+            ),
+            (b"new", false) => (
+                [
+                    104, 92, 125, 125, 22, 203, 114, 61, 125, 212, 247, 247, 158, 141, 158, 89,
+                    173, 145, 37, 118, 107, 197, 220, 71, 81, 31, 172, 61, 44, 9, 92, 5,
+                ],
+                1_810_056_261,
+            ),
+            _ => panic!("no saved intent for this listing"),
+        };
+        let mut op: Operation = serde_json::from_value(serde_json::json!({
+            "id": request,
+            "directory": poll.baseline.directory,
+            "identity": poll.identity,
+            "subfolder": poll.subfolder,
+            "mapping": {"id": 42, "remote": "film.bin", "local": "film.bin"},
+            "outcome": "Intent", "retry": null, "download": "Explicit",
+            "revision": 2, "baseline": 0,
+            "local": [79,83,205,161,140,43,170,12,3,84,187,95,154,62,203,229,
+                      237,18,171,77,142,17,186,135,60,47,17,22,18,2,185,69],
+            "remote": remote,
+            "content": {"size": 3, "crc32": crc32},
+            "change": "Create",
+        }))?;
+        profile.prepare_scratch(&mut op, &poll.dir)?;
+        profile.journal.insert(&op)?;
+        Ok(op)
     }
 
     fn manual(&self, request: &str, data: &[u8]) -> io::Result<PathBuf> {
         OTHER_DEVICE.set(true);
-        let result = self.explicit(request, data);
+        let result = self.save_intent(request, data);
         OTHER_DEVICE.set(false);
         self.private_path(&result?)
     }
@@ -532,10 +574,12 @@ fn cancellation_reopens_private_storage_and_retains_changed_bytes() -> io::Resul
 #[test]
 fn earlier_intent_cannot_stream_during_a_pending_install() -> io::Result<()> {
     let pair = Pair::new(false)?;
-    pair.manual(FIRST, b"abc")?;
-    pair.manual(SECOND, b"abc")?;
+    let scratch = pair.manual(FIRST, b"abc")?;
+    assert_eq!(pair.manual(SECOND, b"abc")?, scratch);
     pair.step(FIRST, b"abc", Goal::Stage)?;
     pair.step(FIRST, b"abc", Goal::Verify)?;
+    let stage = scratch.join(format!("{FIRST}.stage"));
+    let inode = stage.metadata()?.ino();
     let interrupted = Profile::open(&pair.root)?.advance(
         7,
         FIRST,
@@ -561,8 +605,13 @@ fn earlier_intent_cannot_stream_during_a_pending_install() -> io::Result<()> {
     );
     assert!(result.unwrap_err().to_string().contains(FIRST));
     assert_eq!(profile.operation(7, SECOND)?.outcome, Outcome::Intent);
+    assert!(!scratch.join(format!("{SECOND}.stage")).try_exists()?);
+    assert!(!pair.target.try_exists()?);
+    assert_eq!(stage.metadata()?.ino(), inode);
+    assert_eq!(fs::read(stage)?, b"abc");
     drop(profile);
     pair.step(FIRST, b"abc", Goal::Commit)?;
+    assert_eq!(pair.target.metadata()?.ino(), inode);
     assert_eq!(fs::read(pair.target)?, b"abc");
     Ok(())
 }
@@ -581,7 +630,7 @@ fn profile_stages_keep_the_claim_when_bytes_change_at_install() -> io::Result<()
             let reservation = !replace && boundary == Boundary::BeforeInstall;
             let prepare = |id: &str| {
                 if reservation {
-                    pair.explicit(id, b"new")
+                    pair.save_intent(id, b"new")
                 } else {
                     pair.request(b"new")
                 }
@@ -629,6 +678,9 @@ fn profile_stages_keep_the_claim_when_bytes_change_at_install() -> io::Result<()
                     error.to_string(),
                     format!("File already reserved. Inspect request {second} before retrying.")
                 );
+                assert!(Profile::open(&pair.root)?.operation(7, THIRD).is_err());
+                assert!(!pair.target.try_exists()?);
+                assert_eq!(fs::read(&stage)?, b"bad");
             } else {
                 let error = error.downcast::<Unattended>().unwrap();
                 assert!(error.cause.get_ref().unwrap().is::<Stale>());
