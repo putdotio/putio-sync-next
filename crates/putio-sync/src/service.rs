@@ -314,11 +314,18 @@ impl Service {
 
     /// Like [`Self::ask`], but a service whose error `ends` accepts gets a cooperative
     /// version 24 End or a verified signal to end.
-    fn tell(&self, command: Command, ends: fn(&io::Error) -> bool) -> Result<Delivery, Failure> {
+    fn tell(
+        &self,
+        command: Command,
+        ends: fn(&io::Error) -> bool,
+        held: &mut Option<StopMark>,
+    ) -> Result<Delivery, Failure> {
         let starting = matches!(command, Command::Start);
         let mut replacement = None;
         let marker = RefCell::new(None::<Failure>);
-        let pin = RefCell::new(None::<StopPin>);
+        if let Some(previous) = held.as_ref() {
+            self.pin_matches(&previous.pin())?;
+        }
         let told = call_or_end(
             &self.profile,
             command,
@@ -335,11 +342,14 @@ impl Service {
                 if starting {
                     replacement = Some(Permissions::upgrade(peer.pid));
                 }
-                let prepared = self.prepare_stop(peer);
-                if let Ok(prepared) = &prepared {
-                    *pin.borrow_mut() = Some(prepared.pin());
+                let prepared = self.prepare_stop(peer)?;
+                if let Some(previous) = held.as_ref()
+                    && previous.pin() != prepared.pin()
+                {
+                    return Err(self.unusable("The profile changed before the retry."));
                 }
-                prepared
+                // Keep both inodes allocated until the caller finishes saving or launching.
+                Ok(&*held.insert(prepared))
             },
             |peer, prepared| {
                 let prepared = match prepared {
@@ -375,7 +385,7 @@ impl Service {
         if let Some(failure) = marker.into_inner() {
             return Err(failure);
         }
-        let pin = pin.into_inner();
+        let pin = held.as_ref().map(StopMark::pin);
         let told = match told {
             Ok(told) => told,
             Err(error) => {
@@ -585,8 +595,8 @@ impl Service {
 
     /// Start the daemon helper that verifies the owner, waits for it to end,
     /// and only then marks Stop while it owns the profile lock.
-    fn start_mark_stop(&self, prepared: StopMark, peer: i32) -> Result<PendingMark, Failure> {
-        let mut command = self.mark_command("--mark-stopped", &prepared, peer)?;
+    fn start_mark_stop(&self, prepared: &StopMark, peer: i32) -> Result<PendingMark, Failure> {
+        let mut command = self.mark_command("--mark-stopped", prepared, peer)?;
         let mut child = command
             .process_group(0)
             .stdin(Stdio::piped())
@@ -1182,8 +1192,12 @@ impl Service {
             .directory
             .metadata()
             .map_err(|e| self.unusable(&reason(&e)))?;
-        let lock = fs::symlink_metadata(self.profile.join("owner.lock"))
+        let owner = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.profile.join("owner.lock"))
             .map_err(|e| self.unusable(&reason(&e)))?;
+        let lock = owner.metadata().map_err(|e| self.unusable(&reason(&e)))?;
         let expected = StopPin {
             profile_dev: folder.dev(),
             profile_ino: folder.ino(),
@@ -1485,6 +1499,7 @@ impl Service {
 
     pub fn start(&self) -> Result<(), Failure> {
         let deadline = Instant::now() + DEADLINE;
+        let mut held = None;
         let mut replacement = None;
         let mut pin = None;
         while Instant::now() < deadline {
@@ -1492,7 +1507,7 @@ impl Service {
                 error.kind() == io::ErrorKind::Unsupported && !wire::newer(error)
             };
             if replacement.is_none() {
-                match self.tell(Command::Start, older)? {
+                match self.tell(Command::Start, older, &mut held)? {
                     Delivery::Answered(_) => {
                         if let Some(login) = self.login()? {
                             login.repair(None);
@@ -1533,11 +1548,12 @@ impl Service {
             [io::ErrorKind::Unsupported, io::ErrorKind::TimedOut].contains(&error.kind())
         };
         let mut waiting = false;
+        let mut held = None;
         let mut deadline = None;
         let mut pin = None;
         loop {
             if !waiting {
-                match self.tell(Command::End, useless)? {
+                match self.tell(Command::End, useless, &mut held)? {
                     Delivery::Answered(notice) => return Ok(Stop::Saved(notice)),
                     Delivery::WaitForExit { pin: found } => {
                         waiting = true;

@@ -246,7 +246,24 @@ fn swap_profile_on_daemon(
     let swapped = sync.root.join("swapped");
     fs::rename(&program, &real)?;
     let script = format!(
-        "#!/bin/sh\nif [ \"$2\" = {flag} ] && [ ! -e '{}' ]; then\n touch '{}'\n mv '{}' '{}'\n mv '{}' '{}'\n if [ \"$2\" = --background ]; then\n  '{}' \"$@\"\n  status=$?\n  touch '{}'\n  exit $status\n fi\nfi\nexec '{}' \"$@\"\n",
+        r#"#!/bin/sh
+if [ "$2" = {flag} ] && [ ! -e '{}' ]; then
+ touch '{}'
+ for fd in /proc/$PPID/fd/*; do
+  [ "$fd" -ef "$1" ] && touch "$1/held-directory"
+  [ "$fd" -ef "$1/owner.lock" ] && touch "$1/held-lock"
+ done
+ mv '{}' '{}'
+ mv '{}' '{}'
+ if [ "$2" = --background ]; then
+  '{}' "$@"
+  status=$?
+  touch '{}'
+  exit $status
+ fi
+fi
+exec '{}' "$@"
+"#,
         swapped.display(),
         swapped.display(),
         profile.display(),
@@ -260,6 +277,16 @@ fn swap_profile_on_daemon(
     fs::write(&program, script)?;
     fs::set_permissions(&program, Permissions::from_mode(0o755))?;
     Ok((moved, real))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_held(moved: &Path) {
+    // Without a live descriptor, unlinking the old lock can recycle its inode.
+    assert!(
+        moved.join("held-directory").exists(),
+        "released the profile"
+    );
+    assert!(moved.join("held-lock").exists(), "released the owner lock");
 }
 
 fn kernel_mode(command: &mut Process, mode: &str) {
@@ -770,6 +797,7 @@ fn a_stop_after_the_old_service_is_not_saved_in_a_replacement_profile() -> io::R
     let (moved, _) = swap_profile_on_daemon(&sync, "--set-stopped", &parked)?;
     let stop = sync.cli(&["stop"])?;
     assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert_held(&moved);
     assert_eq!(
         answer(other)?.code,
         None,
@@ -799,6 +827,7 @@ fn a_start_after_the_old_service_does_not_start_a_replacement_profile() -> io::R
     let (moved, _) = swap_profile_on_daemon(&sync, "--clear-stopped", &parked)?;
     let start = sync.cli(&["start"])?;
     assert_eq!(start.code, Some(1), "{start:?}");
+    assert_held(&moved);
     assert_eq!(
         answer(other)?.code,
         None,
@@ -859,6 +888,7 @@ fn a_v24_stop_verification_stays_with_the_pinned_profile() -> io::Result<()> {
     let (moved, _) = swap_profile_on_daemon(&sync, "--is-stopped", &parked)?;
     let stop = sync.cli(&["stop"])?;
     assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert_held(&moved);
     assert_eq!(answer(other)?.code, Some(0));
     assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
     assert!(saved_stopped(&profile)?);

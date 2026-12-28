@@ -843,7 +843,10 @@ fn a_pinned_open_refuses_a_replaced_owner_lock_before_mutation() -> io::Result<(
     use std::os::unix::fs::MetadataExt;
     let dir = profile()?;
     let profile_meta = fs::metadata(dir.path())?;
-    let lock_meta = fs::metadata(dir.path().join("owner.lock"))?;
+    // The client holds the original open across the exchange and the final helper.
+    // Without it the filesystem can immediately recycle the unlinked inode.
+    let held = fs::File::open(dir.path().join("owner.lock"))?;
+    let lock_meta = held.metadata()?;
     let pin = ProfilePin {
         profile_dev: profile_meta.dev(),
         profile_ino: profile_meta.ino(),
@@ -853,6 +856,7 @@ fn a_pinned_open_refuses_a_replaced_owner_lock_before_mutation() -> io::Result<(
     let owner = dir.path().join("owner.lock");
     fs::remove_file(&owner)?;
     fs::write(&owner, b"another lock")?;
+    assert_ne!(owner.metadata()?.ino(), held.metadata()?.ino());
     let database_before = fs::read(dir.path().join("runtime.sqlite"))?;
     let error = Profile::open_pinned(dir.path(), pin)
         .err()
