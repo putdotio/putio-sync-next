@@ -599,21 +599,63 @@ mod unix {
         Ok(id)
     }
 
+    // Pin the socket peer before waiting for a reply. Its PID may already
+    // belong to someone else by the time we send either signal.
+    #[cfg(target_os = "linux")]
+    fn target(stream: &UnixStream) -> io::Result<impl Fn(i32) -> bool + use<>> {
+        use nix::sys::socket::{getsockopt, sockopt};
+        use std::os::fd::AsRawFd;
+        let fd = getsockopt(stream, sockopt::PeerPidfd)?;
+        Ok(move |signal: i32| {
+            // SAFETY: fd stays open in this closure; a null siginfo asks the
+            // kernel to supply the same information as kill(2).
+            unsafe {
+                nix::libc::syscall(
+                    nix::libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<nix::libc::siginfo_t>(),
+                    0,
+                ) == 0
+            }
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn target(stream: &UnixStream) -> io::Result<impl Fn(i32) -> bool + use<>> {
+        use nix::sys::socket::{audit_token_t, getsockopt, sockopt};
+        unsafe extern "C" {
+            fn proc_signal_with_audittoken(token: *mut audit_token_t, signal: i32) -> i32;
+        }
+        let token = getsockopt(stream, sockopt::LocalPeerToken)?;
+        Ok(move |signal| {
+            let mut peer = token;
+            // SAFETY: the kernel supplied this audit token for the connected
+            // peer. The mutable copy is valid for the duration of the call.
+            unsafe { proc_signal_with_audittoken(&mut peer, signal) == 0 }
+        })
+    }
+
     /// Give `ends` the peer PID and result before sending SIGTERM if it accepts.
     pub fn call_or_end(
         profile: &Path,
         command: Command,
         ends: impl FnOnce(i32, &io::Result<Snapshot>) -> bool,
     ) -> io::Result<Snapshot> {
-        use nix::sys::signal::{Signal, kill};
         let stream = connect(profile)?;
         let id = peer(&stream)?;
+        let signal = target(&stream);
         let result = exchange(stream, command);
         if ends(id, &result) && id > 1 {
-            let id = nix::unistd::Pid::from_raw(id);
-            let _ = kill(id, Signal::SIGTERM);
-            // A suspended process takes the signal only when it goes on.
-            let _ = kill(id, Signal::SIGCONT);
+            let signal = signal.map_err(|error| {
+                io::Error::other(format!(
+                    "Sync cannot safely signal the earlier service: {error}"
+                ))
+            })?;
+            if signal(nix::libc::SIGTERM) {
+                // A suspended process takes the signal only when it goes on.
+                signal(nix::libc::SIGCONT);
+            }
         }
         result
     }

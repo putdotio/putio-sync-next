@@ -265,6 +265,7 @@ fn a_running_reply_to_stop_only_ends_the_same_service() -> io::Result<()> {
         let stop = sync.cli(&["stop"])?;
         if replaced {
             assert_eq!(stop.code, Some(1), "{stop:?}");
+            assert!(stop.err.contains("Sync did not confirm Stop."), "{stop:?}");
             assert_eq!(answer(peer)?.code, Some(0));
             assert!(!call(&profile, Command::Snapshot)?.stopped);
             sync.stop()?;
@@ -978,14 +979,16 @@ fn received(snapshot: Snapshot) -> Option<u64> {
 #[test]
 #[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
 fn stop_on_a_full_profile_drive_holds_across_restart() -> io::Result<()> {
-    full_profile(None)?;
+    full_profile(None, false)?;
     if let Some(previous) = std::env::var_os("SYNC_LAB_PREVIOUS_DAEMON") {
-        full_profile(Some(Path::new(&previous)))?;
+        for locked in [false, true] {
+            full_profile(Some(Path::new(&previous)), locked)?;
+        }
     }
     Ok(())
 }
 
-fn full_profile(previous: Option<&Path>) -> io::Result<()> {
+fn full_profile(previous: Option<&Path>, locked: bool) -> io::Result<()> {
     let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
     let mut library = Library::new(227);
     let remote = library.folder(0, "Films");
@@ -997,47 +1000,80 @@ fn full_profile(previous: Option<&Path>) -> io::Result<()> {
     let films = sync.lab.local("films")?;
     let film = films.join("film.mkv");
     let cloud = &sync.lab.cloud;
-    let daemon = sync.root.join("sync-daemon");
-    let current = sync.root.join("current");
-    if let Some(previous) = previous {
-        fs::rename(&daemon, &current)?;
-        fs::copy(previous, &daemon)?;
-    }
     sync.start()?;
     sync.sign_in()?;
+    let programs = [("sync-daemon", "lab-daemon"), ("putio-sync", "lab-cli")];
+    if let Some(previous) = previous {
+        sync.stop()?;
+        for (name, binary) in programs {
+            let installed = sync.root.join(name);
+            fs::rename(&installed, installed.with_extension("current"))?;
+            fs::copy(previous.with_file_name(binary), installed)?;
+        }
+        sync.start()?;
+    }
     cloud.hold();
     let add = sync.cli(&["add", "/Films", &films.to_string_lossy(), "--yes"])?;
     assert_eq!(add.code, Some(0), "{add:?}");
     const PREFIX: u64 = 16 * 1024;
+    let mut stage = None;
     wait("no prefix", || {
-        Ok(received(call(&profile, Command::Snapshot)?) == Some(PREFIX))
-    })?;
-    let scratch = fs::read_dir(&films)?
-        .collect::<io::Result<Vec<_>>>()?
-        .into_iter()
-        .find(|entry| {
-            entry
+        for entry in fs::read_dir(&films)? {
+            let entry = entry?;
+            if !entry
                 .file_name()
                 .as_encoded_bytes()
                 .starts_with(b".putio-sync-stage-")
-        })
-        .expect("private staging folder");
-    let stage = fs::read_dir(scratch.path())?
-        .collect::<io::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "stage"))
-        .expect("partial film");
+            {
+                continue;
+            }
+            for file in fs::read_dir(entry.path())? {
+                let path = file?.path();
+                if path.extension().is_some_and(|ext| ext == "stage")
+                    && fs::metadata(&path)?.len() == PREFIX
+                {
+                    stage = Some(path);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })?;
+    let stage = stage.expect("partial film");
     let partial = File::open(&stage)?;
     let inode = partial.metadata()?.ino();
     assert_eq!(partial.metadata()?.len(), PREFIX);
     if previous.is_some() {
         // Upgrade the installation while the previous daemon owns the profile.
-        fs::rename(current, daemon)?;
+        for (name, _) in programs {
+            let installed = sync.root.join(name);
+            fs::rename(installed.with_extension("current"), installed)?;
+        }
     }
+    let running = sync.services()?;
+    assert_eq!(running.len(), 1);
+    let lock = if locked {
+        let db =
+            rusqlite::Connection::open(profile.join("runtime.sqlite")).map_err(io::Error::other)?;
+        db.execute_batch("BEGIN EXCLUSIVE")
+            .map_err(io::Error::other)?;
+        Some(db)
+    } else {
+        None
+    };
     let filler = fill(&sync)?;
     cloud.take_requests();
-    sync.stop()?;
+    let stop = sync.spawn(&["stop"])?;
+    if let Some(db) = lock {
+        // Do not unlock until the earlier daemon has gone. It could otherwise
+        // resume the open request without any new traffic.
+        wait("the earlier daemon stayed during the database lock", || {
+            Ok(!sync.services()?.contains(&running[0]))
+        })?;
+        db.execute_batch("COMMIT").map_err(io::Error::other)?;
+    }
+    assert_eq!(answer(stop)?, done(STOPPED));
+    sync.settles("a service stays after stop", 0)?;
     assert_eq!(sync.cli(&["status"])?, off(OFF));
     fs::remove_file(filler)?;
     cloud.release();

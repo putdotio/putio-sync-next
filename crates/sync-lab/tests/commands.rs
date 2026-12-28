@@ -567,7 +567,7 @@ fn add_reports_a_count_once_during_a_wait_and_stop_cancels_it() -> io::Result<()
 fn an_older_client_cannot_apply_a_preview() -> io::Result<()> {
     use std::os::unix::net::UnixStream;
     use sync_client::{Answer, Command, Reply, SOCKET, wire};
-    assert_eq!(wire::VERSION, 24);
+    assert_eq!(wire::VERSION, 25);
     let setup = setup(97)?;
     let daemon = start(&setup)?;
     let original = settings(&setup.lab)?;
@@ -580,7 +580,7 @@ fn an_older_client_cannot_apply_a_preview() -> io::Result<()> {
     let Some(Answer::Add(added)) = daemon.call(add)?.answer else {
         panic!("no preview")
     };
-    for version in [20, 21, 22, 23] {
+    for version in [20, 21, 22, 23, 24] {
         let mut socket = UnixStream::connect(setup.lab.profile().join(SOCKET))?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         writeln!(

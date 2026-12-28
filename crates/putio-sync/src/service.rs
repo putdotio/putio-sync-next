@@ -178,59 +178,37 @@ impl Service {
     fn tell(&self, command: Command, ends: fn(&io::Error) -> bool) -> Result<Delivery, Failure> {
         let starting = matches!(command, Command::Start);
         let mut replacement = None;
-        let mut peer = None;
+        let mut ending = false;
         let told = call_or_end(&self.profile, command, |pid, result| {
-            peer = Some(pid);
-            let useless = result.as_ref().is_err_and(ends);
-            if useless {
+            // A false acknowledgement is not a saved Stop. Only retire that
+            // peer if it still answers for the profile, never its replacement.
+            let refused = !starting
+                && result.as_ref().is_ok_and(|snapshot| !snapshot.stopped)
+                && matches!(self.saved("--is-stopped"), Ok(Saved::Busy))
+                && sync_client::process(&self.profile).is_ok_and(|current| current == pid);
+            ending = refused || result.as_ref().is_err_and(ends);
+            if ending {
                 if starting {
                     replacement = Some(Permissions::upgrade(pid));
                 }
-                self.halt_login();
+                // Unload before signaling: after exit the name may be reused.
+                match self.login() {
+                    Ok(login) => login.iter().for_each(Autostart::halt),
+                    Err(failure) => eprintln!("Warning: {}", failure.text()),
+                }
             }
-            useless
+            ending
         });
         match told {
-            Ok(snapshot) if starting || snapshot.stopped => Ok(Delivery::Answered),
-            Err(error) if ends(&error) && error.kind() == io::ErrorKind::TimedOut => {
-                Ok(Delivery::WaitForExit)
-            }
-            Err(error) if ends(&error) || self.absent(&error) => Ok(Delivery::Absent(replacement)),
-            Err(error) if starting || error.kind() != io::ErrorKind::Other => {
-                Err(self.explain(error))
-            }
-            _ if peer.is_some_and(|pid| self.end_remaining(pid)) => {
-                self.halt_login();
-                Ok(Delivery::WaitForExit)
-            }
-            Err(error) => Err(self.explain(error)),
-            Ok(_) => Err(Failure::Failed(
+            Ok(_) if ending => Ok(Delivery::WaitForExit),
+            Err(error) if !starting && ends(&error) => Ok(Delivery::WaitForExit),
+            Ok(snapshot) if !starting && !snapshot.stopped => Err(Failure::Failed(
                 "Sync did not confirm Stop. Try again.".into(),
             )),
+            Ok(_) => Ok(Delivery::Answered),
+            Err(error) if ends(&error) || self.absent(&error) => Ok(Delivery::Absent(replacement)),
+            Err(error) => Err(self.explain(error)),
         }
-    }
-
-    // A login service would start the earlier program again.
-    fn halt_login(&self) {
-        match self.login() {
-            Ok(login) => login.iter().for_each(Autostart::halt),
-            Err(failure) => eprintln!("Warning: {}", failure.text()),
-        }
-    }
-
-    /// Earlier services on the same protocol kept working after refusing End.
-    /// A current service exits even on failure: keep its error unless the very
-    /// same peer still answers for a busy profile.
-    fn end_remaining(&self, previous: i32) -> bool {
-        if previous <= 1 || !matches!(self.saved("--is-stopped"), Ok(Saved::Busy)) {
-            return false;
-        }
-        let mut same = false;
-        let _ = call_or_end(&self.profile, Command::Snapshot, |pid, reply| {
-            same = pid == previous && reply.is_ok();
-            same
-        });
-        same
     }
 
     /// A file that is not one of Sync has the place of one.

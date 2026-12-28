@@ -8,7 +8,9 @@ use serde::{
 };
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 24;
+// From v25, End terminates the service even when saving Stop fails. A v24
+// service could keep transferring after an error, including under a database lock.
+pub const VERSION: u16 = 25;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]

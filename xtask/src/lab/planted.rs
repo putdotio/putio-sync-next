@@ -908,11 +908,11 @@ const BUGS: &[Bug] = &[
         catch: Catch::Hunt(&["problem-is-refused"]),
     },
     Bug {
-        breaks: "Stop never signals a replacement service after a refused request",
-        name: "a refused Stop ends a different peer",
+        breaks: "Stop distinguishes the refusing service from its replacement",
+        name: "a refused Stop accepts a different peer",
         file: REACH,
-        from: "same = pid == previous && reply.is_ok();",
-        to: "same = pid > 1 && reply.is_ok();",
+        from: "sync_client::process(&self.profile).is_ok_and(|current| current == pid)",
+        to: "sync_client::process(&self.profile).is_ok_and(|current| current > 1)",
         catch: Catch::Test("lifecycle", "a_running_reply_to_stop_only_ends_the_same_service"),
     },
     Bug {
