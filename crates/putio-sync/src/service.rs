@@ -12,8 +12,8 @@ use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use sync_client::{
-    Command, LOG, OWNED, REFUSED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call, call_or_end,
-    check_profile, wire,
+    Command, Ending, LOG, OWNED, Peer, REFUSED, Reply, SOCKET, STOPPED, Snapshot, UNUSED, call,
+    call_or_end, check_profile, wire,
 };
 use sync_client::{LOGIN_OFF as TURNED_OFF, LOGIN_PROMISED as PROMISE};
 
@@ -74,6 +74,8 @@ struct StopMark {
     profile: (u64, u64),
     lock: (u64, u64),
     peer_start: Option<u64>,
+    #[cfg(target_os = "macos")]
+    token: [u32; 8],
 }
 
 /// A folder of the user: the one that Linux names in `variable`, or `mac` or `linux` below HOME.
@@ -183,11 +185,11 @@ impl Service {
         }
     }
 
-    /// Like [`Self::ask`], but a service whose error `ends` accepts gets a signal to end.
+    /// Like [`Self::ask`], but a service whose error `ends` accepts gets a cooperative
+    /// version 24 End or a verified signal to end.
     fn tell(&self, command: Command, ends: fn(&io::Error) -> bool) -> Result<Delivery, Failure> {
         let starting = matches!(command, Command::Start);
         let mut replacement = None;
-        let mut ending = false;
         let mut marker = None;
         let told = call_or_end(
             &self.profile,
@@ -199,14 +201,15 @@ impl Service {
                     && result.as_ref().is_ok_and(|snapshot| !snapshot.stopped)
                     && matches!(self.saved("--is-stopped"), Ok(Saved::Busy))
                     && sync_client::process(&self.profile).is_ok_and(|current| current == pid);
-                ending = refused || result.as_ref().is_err_and(ends);
-                ending
+                refused || result.as_ref().is_err_and(ends)
             },
-            |pid| self.prepare_stop(pid),
-            |pid, prepared| {
+            |peer| {
                 if starting {
-                    replacement = Some(Permissions::upgrade(pid));
+                    replacement = Some(Permissions::upgrade(peer.pid));
                 }
+                self.prepare_stop(peer)
+            },
+            |peer, prepared| {
                 let prepared = match prepared {
                     Ok(prepared) => prepared,
                     Err(failure) => {
@@ -216,7 +219,7 @@ impl Service {
                 };
                 // Save the choice before the signal so a login restart stays off,
                 // including a restart of an older service that rejects Stop.
-                if let Err(failure) = self.mark_stop_pending(prepared, pid) {
+                if let Err(failure) = self.mark_stop_pending(prepared, peer.pid) {
                     marker = Some(failure);
                     return Err(io::Error::other("Sync could not mark Stop pending."));
                 }
@@ -226,21 +229,82 @@ impl Service {
         if let Some(failure) = marker {
             return Err(failure);
         }
-        match told {
-            Ok(_) if ending => Ok(Delivery::WaitForExit),
-            Err(error) if !starting && ends(&error) => Ok(Delivery::WaitForExit),
-            Ok(snapshot) if !starting && !snapshot.stopped => Err(Failure::Failed(
-                "Sync did not confirm Stop. Try again.".into(),
-            )),
-            Ok(_) => Ok(Delivery::Answered),
-            Err(error) if ends(&error) || self.absent(&error) => Ok(Delivery::Absent(replacement)),
-            Err(error) => Err(self.explain(error)),
+        let told = match told {
+            Ok(told) => told,
+            Err(error) => {
+                if !starting && ends(&error) {
+                    return Ok(Delivery::WaitForExit);
+                }
+                if ends(&error) || self.absent(&error) {
+                    return Ok(Delivery::Absent(replacement));
+                }
+                return Err(self.explain(error));
+            }
+        };
+        match told.ending {
+            Ending::Cooperative => {
+                self.verify_cooperative_stop()?;
+                if starting {
+                    Ok(Delivery::Absent(replacement))
+                } else {
+                    Ok(Delivery::Answered)
+                }
+            }
+            Ending::Signaled => {
+                if starting {
+                    Ok(Delivery::Absent(replacement))
+                } else {
+                    Ok(Delivery::WaitForExit)
+                }
+            }
+            Ending::None => match told.reply {
+                Ok(snapshot) if !starting && !snapshot.stopped => Err(Failure::Failed(
+                    "Sync did not confirm Stop. Try again.".into(),
+                )),
+                Ok(_) => Ok(Delivery::Answered),
+                Err(error) if ends(&error) => {
+                    if starting {
+                        Ok(Delivery::Absent(replacement))
+                    } else {
+                        Ok(Delivery::WaitForExit)
+                    }
+                }
+                Err(error) if self.absent(&error) => Ok(Delivery::Absent(replacement)),
+                Err(error) => Err(self.explain(error)),
+            },
+        }
+    }
+
+    /// A cooperative version 24 End is only accepted after the old service saved
+    /// Stop and exited. Never let the caller's own save hide a failed old save.
+    fn verify_cooperative_stop(&self) -> Result<(), Failure> {
+        let deadline = Instant::now() + DEADLINE;
+        let recover = if cfg!(target_os = "macos") {
+            "Find Sync in Activity Monitor and quit it, then run \"putio-sync stop\" again."
+        } else {
+            "Run \"putio-sync stop\" again after the service ends."
+        };
+        loop {
+            match self.saved("--is-stopped")? {
+                Saved::Stopped => return Ok(()),
+                Saved::Busy if Instant::now() < deadline => thread::sleep(POLL),
+                Saved::Busy => {
+                    return Err(Failure::Failed(format!(
+                        "The earlier service did not end after saving Stop. Transfers may continue. {recover}"
+                    )));
+                }
+                _ => {
+                    return Err(Failure::Failed(format!(
+                        "The earlier service did not save Stop. Transfers may continue. {recover}"
+                    )));
+                }
+            }
         }
     }
 
     /// Tie the profile and its owner lock to the peer before the exchange, so
     /// a move or replacement during the exchange cannot reach another owner.
-    fn prepare_stop(&self, peer: i32) -> Result<StopMark, Failure> {
+    fn prepare_stop(&self, peer: Peer) -> Result<StopMark, Failure> {
         let unchanged = |why: &str| {
             self.unusable(&format!(
                 "The profile changed while Sync was ending the service. Nothing was signaled. {why}"
@@ -276,13 +340,15 @@ impl Service {
         if (named.dev(), named.ino()) != (lock_meta.dev(), lock_meta.ino()) {
             return Err(unchanged("The owner lock was replaced."));
         }
-        let peer_start = self.process_start(peer)?;
+        let peer_start = self.process_start(peer.pid)?;
         Ok(StopMark {
             _directory: directory,
             _lock: lock,
             profile: (profile.dev(), profile.ino()),
             lock: (lock_meta.dev(), lock_meta.ino()),
             peer_start,
+            #[cfg(target_os = "macos")]
+            token: peer.token,
         })
     }
 
@@ -329,6 +395,11 @@ impl Service {
         command.env("SYNC_MARK_LOCK_INO", prepared.lock.1.to_string());
         if let Some(start) = prepared.peer_start {
             command.env("SYNC_MARK_PEER_START", start.to_string());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let token: Vec<String> = prepared.token.iter().map(u32::to_string).collect();
+            command.env("SYNC_MARK_PEER_TOKEN", token.join(","));
         }
         let output = command.process_group(0).stderr(Stdio::piped()).output();
         let output = output.map_err(|error| self.unusable(&reason(&error)))?;
@@ -654,7 +725,8 @@ impl Service {
         })
     }
 
-    /// No stop is saved, so a kill during handover leaves Sync allowed.
+    /// Move a running service to the login service. A pending Stop mark protects
+    /// a restart during the handoff, then Start clears it.
     fn transfer(
         &self,
         login: &Autostart,
@@ -664,14 +736,36 @@ impl Service {
         if login.running() {
             return Ok(runs);
         }
-        match call_or_end(
+        let mut marker = None;
+        let told = call_or_end(
             &self.profile,
             Command::Snapshot,
             |_, reply| reply.is_ok(),
-            |_| (),
-            |_, ()| Ok(()),
-        ) {
-            Ok(_) => (),
+            |peer| self.prepare_stop(peer),
+            |peer, prepared| {
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(failure) => {
+                        marker = Some(failure);
+                        return Err(io::Error::other("Sync could not prepare Stop."));
+                    }
+                };
+                if let Err(failure) = self.mark_stop_pending(prepared, peer.pid) {
+                    marker = Some(failure);
+                    return Err(io::Error::other("Sync could not mark Stop pending."));
+                }
+                Ok(())
+            },
+        );
+        if let Some(failure) = marker {
+            return Err(failure);
+        }
+        match told {
+            Ok(told) => match told.reply {
+                Ok(_) => (),
+                Err(error) if self.absent(&error) => return Ok(runs),
+                Err(error) => return Err(self.explain(error)),
+            },
             Err(error) if self.absent(&error) => return Ok(runs),
             Err(error) => return Err(self.explain(error)),
         }
@@ -682,6 +776,8 @@ impl Service {
             }
             thread::sleep(POLL);
         }
+        // The handover ends the old process without keeping Sync stopped.
+        self.saved("--clear-stopped")?;
         self.join_using(Some(permissions))?;
         // Without the service, `join` starts the daemon itself.
         let handed = Instant::now() + Duration::from_secs(3);

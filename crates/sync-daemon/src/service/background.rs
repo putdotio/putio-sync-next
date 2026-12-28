@@ -67,9 +67,29 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
                 let peer_start = std::env::var("SYNC_MARK_PEER_START")
                     .ok()
                     .and_then(|text| text.parse().ok());
+                #[cfg(target_os = "macos")]
+                let token = {
+                    let text = std::env::var("SYNC_MARK_PEER_TOKEN").map_err(|_| {
+                        io::Error::other("Sync could not verify the service owner.")
+                    })?;
+                    let values: Vec<u32> = text
+                        .split(',')
+                        .map(|value| {
+                            value.parse().map_err(|_| {
+                                io::Error::other("Sync could not verify the service owner.")
+                            })
+                        })
+                        .collect::<io::Result<_>>()?;
+                    let token: [u32; 8] = values.try_into().map_err(|_| {
+                        io::Error::other("Sync could not verify the service owner.")
+                    })?;
+                    token
+                };
                 Ok(MarkStop {
                     peer,
                     peer_start,
+                    #[cfg(target_os = "macos")]
+                    token,
                     profile_dev: number("SYNC_MARK_PROFILE_DEV")?,
                     profile_ino: number("SYNC_MARK_PROFILE_INO")?,
                     lock_dev: number("SYNC_MARK_LOCK_DEV")?,

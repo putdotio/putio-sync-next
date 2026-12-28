@@ -144,6 +144,7 @@ fn stop_holds_in_a_damaged_profile() -> io::Result<()> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn start_and_stop_end_a_service_of_another_version() -> io::Result<()> {
     let sync = installed(Library::new(13))?;
     for command in ["start", "stop"] {
@@ -228,6 +229,7 @@ fn stop_ends_a_frozen_service() -> io::Result<()> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn an_older_service_ends_through_the_older_kernel_path() -> io::Result<()> {
     for mode in ["current", "old", "no-open"] {
         let sync = installed(Library::new(28))?;
@@ -258,6 +260,7 @@ fn an_older_service_ends_through_the_older_kernel_path() -> io::Result<()> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn start_replaces_an_older_service_through_the_older_kernel_path() -> io::Result<()> {
     for mode in ["current", "old", "no-open"] {
         let sync = installed(Library::new(29))?;
@@ -418,7 +421,8 @@ fn mark_stop_refuses_a_missing_or_invalid_peer() -> io::Result<()> {
     assert_eq!(fs::read(profile.join("owner.lock"))?, original);
     let profile_meta = fs::metadata(&profile)?;
     let lock_meta = fs::metadata(profile.join("owner.lock"))?;
-    let expected = [
+    #[allow(unused_mut)]
+    let mut expected = vec![
         ("SYNC_MARK_PEER_PID", "1".to_string()),
         ("SYNC_MARK_PEER_START", "0".to_string()),
         ("SYNC_MARK_PROFILE_DEV", profile_meta.dev().to_string()),
@@ -426,6 +430,8 @@ fn mark_stop_refuses_a_missing_or_invalid_peer() -> io::Result<()> {
         ("SYNC_MARK_LOCK_DEV", lock_meta.dev().to_string()),
         ("SYNC_MARK_LOCK_INO", lock_meta.ino().to_string()),
     ];
+    #[cfg(target_os = "macos")]
+    expected.push(("SYNC_MARK_PEER_TOKEN", "0,0,0,0,0,1,0,0".to_string()));
     let invalid = mark(&expected)?;
     assert_eq!(invalid.code, Some(1), "{invalid:?}");
     assert_eq!(fs::read(profile.join("owner.lock"))?, original);
@@ -546,6 +552,7 @@ fn stop_never_asks_the_named_login_service_to_end() -> io::Result<()> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_running_reply_to_stop_only_ends_the_same_service() -> io::Result<()> {
     // Use a child for the peer: a correct client will signal it in the first case.
     if let Some(profile) = std::env::var_os("SYNC_LAB_RUNNING_REPLY") {
@@ -607,6 +614,330 @@ fn a_running_reply_to_stop_only_ends_the_same_service() -> io::Result<()> {
             assert_eq!(stop, done(STOPPED));
             assert_eq!(answer(peer)?.code, None);
             assert_eq!(sync.cli(&["status"])?, off(OFF));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_and_start_end_a_v24_service_through_its_protocol() -> io::Result<()> {
+    for command in ["stop", "start"] {
+        let sync = installed(Library::new(36))?;
+        sync.start()?;
+        sync.kill()?;
+        let other = other_version(&sync, "24")?;
+        let ended = sync.cli(&[command])?;
+        assert_eq!(
+            (ended.code, &*ended.err),
+            (Some(0), ""),
+            "{command}: {ended:?}"
+        );
+        assert_eq!(answer(other)?.code, Some(0), "{command}: no signal");
+        assert_eq!(
+            fs::read(sync.profile().join("owner.lock"))?.len(),
+            32,
+            "{command}: a saved Stop needs no marker"
+        );
+        if command == "start" {
+            assert_eq!(sync.cli(&["status"])?.code, Some(0));
+            sync.settles("not one service", 1)?;
+            sync.stop()?;
+        } else {
+            assert_eq!(sync.cli(&["status"])?, off(OFF));
+            sync.settles("the service stays", 0)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_v24_service_that_does_not_save_stop_is_not_trusted() -> io::Result<()> {
+    let sync = installed(Library::new(37))?;
+    sync.start()?;
+    sync.kill()?;
+    let other = other_version(&sync, "24-unsaved")?;
+    let original = fs::read(sync.profile().join("owner.lock"))?;
+    let stop = sync.cli(&["stop"])?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert!(stop.err.contains("did not save Stop"), "{stop:?}");
+    assert!(stop.err.contains("Transfers may continue"), "{stop:?}");
+    assert_eq!(answer(other)?.code, Some(0));
+    assert_eq!(fs::read(sync.profile().join("owner.lock"))?, original);
+    assert_eq!(sync.cli(&["status"])?, off(IDLE));
+    Ok(())
+}
+
+#[test]
+fn a_v24_refusal_follows_the_platform_rule() -> io::Result<()> {
+    for mode in ["24-refuse", "24-stay"] {
+        let sync = installed(Library::new(38))?;
+        sync.start()?;
+        sync.kill()?;
+        #[allow(unused_mut)]
+        let mut other = other_version(&sync, mode)?;
+        #[cfg(target_os = "macos")]
+        let original = fs::read(sync.profile().join("owner.lock"))?;
+        let mut stop = sync.command("putio-sync");
+        stop.env("SYNC_LAB_PATIENCE", "2").arg("stop");
+        let stop = answer(stop.spawn()?)?;
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(stop, done(STOPPED), "{mode}");
+            assert_eq!(answer(other)?.code, None, "{mode}: Linux signal fallback");
+            assert_eq!(
+                fs::read(sync.profile().join("owner.lock"))?.len(),
+                33,
+                "{mode}"
+            );
+            assert_eq!(sync.cli(&["status"])?, off(OFF), "{mode}");
+            sync.start()?;
+            sync.stop()?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(stop.code, Some(1), "{mode}: {stop:?}");
+            assert!(
+                stop.err.contains("Transfers may continue"),
+                "{mode}: {stop:?}"
+            );
+            assert!(stop.err.contains("Activity Monitor"), "{mode}: {stop:?}");
+            assert!(
+                other.try_wait()?.is_none(),
+                "{mode}: the old service was signaled"
+            );
+            assert_eq!(fs::read(sync.profile().join("owner.lock"))?, original);
+            let _ = other.kill();
+            let _ = other.wait();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_v24_service_is_not_ended_through_a_replacement_peer() -> io::Result<()> {
+    if let Some(profile) = std::env::var_os("SYNC_LAB_REPLACEMENT_PEER") {
+        use std::os::unix::net::UnixListener;
+        let profile = Path::new(&profile);
+        let socket = profile.join(sync_client::SOCKET);
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        fs::write(profile.join("peer-ready"), b"")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut buf = [0_u8; 512];
+                    if let Ok(count @ 1..) = stream.read(&mut buf) {
+                        fs::write(profile.join("peer-got"), &buf[..count])?;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let sync = installed(Library::new(39))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    #[cfg(target_os = "macos")]
+    let original = fs::read(profile.join("owner.lock"))?;
+    let unlinked = sync.root.join("yield-unlinked");
+    let go = sync.root.join("yield-go");
+    let ready = profile.join("peer-ready");
+    let got = profile.join("peer-got");
+    #[allow(unused_mut)]
+    let mut other = sync
+        .command("putio-sync")
+        .args([
+            "other-version",
+            profile.to_string_lossy().as_ref(),
+            "24-yield",
+        ])
+        .env("SYNC_LAB_YIELD_UNLINKED", &unlinked)
+        .env("SYNC_LAB_YIELD_GO", &go)
+        .spawn()?;
+    wait("no v24 peer", || {
+        profile.join(sync_client::SOCKET).try_exists()
+    })?;
+    let stop = sync
+        .command("putio-sync")
+        .env("SYNC_LAB_PATIENCE", "2")
+        .arg("stop")
+        .spawn()?;
+    wait("the v24 peer did not yield its socket", || {
+        unlinked.try_exists()
+    })?;
+    fs::copy(std::env::current_exe()?, sync.root.join("peer"))?;
+    let mut replacement = sync
+        .command("peer")
+        .env("SYNC_LAB_REPLACEMENT_PEER", &profile)
+        .args([
+            "--exact",
+            "a_v24_service_is_not_ended_through_a_replacement_peer",
+        ])
+        .spawn()?;
+    wait("no replacement peer", || ready.try_exists())?;
+    fs::write(&go, b"")?;
+    let stop = answer(stop)?;
+    assert!(
+        !got.try_exists()?,
+        "the replacement peer received {:?}",
+        fs::read(&got).unwrap_or_default()
+    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(stop, done(STOPPED));
+        assert_eq!(answer(other)?.code, None);
+        assert_eq!(fs::read(profile.join("owner.lock"))?.len(), 33);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(stop.code, Some(1), "{stop:?}");
+        assert!(stop.err.contains("Transfers may continue"), "{stop:?}");
+        assert!(
+            other.try_wait()?.is_none(),
+            "the original old service was signaled"
+        );
+        assert_eq!(fs::read(profile.join("owner.lock"))?, original);
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+    let _ = replacement.kill();
+    let _ = replacement.wait();
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_frozen_older_service_without_claim_is_left_alone() -> io::Result<()> {
+    let sync = installed(Library::new(44))?;
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let socket = profile.join(sync_client::SOCKET);
+    let _ = fs::remove_file(&socket);
+    let mut other = sync
+        .command("putio-sync")
+        .args([
+            "other-version",
+            profile.to_string_lossy().as_ref(),
+            "silent",
+        ])
+        .spawn()?;
+    wait("no silent service", || socket.try_exists())?;
+    let original = fs::read(profile.join("owner.lock"))?;
+    let stop = sync
+        .command("putio-sync")
+        .env("SYNC_LAB_PATIENCE", "2")
+        .arg("stop")
+        .spawn()?;
+    let stop = answer(stop)?;
+    assert_eq!(stop.code, Some(1), "{stop:?}");
+    assert!(stop.err.contains("Transfers may continue"), "{stop:?}");
+    assert!(stop.err.contains("Activity Monitor"), "{stop:?}");
+    assert!(
+        other.try_wait()?.is_none(),
+        "the frozen service was signaled"
+    );
+    assert_eq!(fs::read(profile.join("owner.lock"))?, original);
+    let _ = other.kill();
+    let _ = other.wait();
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_macos_service_locks_its_claim_for_its_lifetime() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let sync = installed(Library::new(43))?;
+    sync.start()?;
+    let service = sync.services()?[0];
+    let profile = sync.profile();
+    let locked_by = |path: &Path| -> io::Result<(i16, i32)> {
+        let file = File::open(path)?;
+        let mut lock = libc::flock {
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+        };
+        // SAFETY: the file is open and lock is a writable flock value.
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
+        assert_eq!(result, 0);
+        Ok((lock.l_type, lock.l_pid))
+    };
+    let claim = profile.join("owner.claim");
+    assert_eq!(
+        locked_by(&claim)?,
+        (libc::F_WRLCK as libc::c_short, service)
+    );
+    assert_eq!(sync.cli(&["status"])?.code, Some(0));
+    assert_eq!(sync.cli(&["start"])?.code, Some(0));
+    assert_eq!(
+        locked_by(&claim)?,
+        (libc::F_WRLCK as libc::c_short, service),
+        "a request closed the claim descriptor"
+    );
+    sync.stop()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_PREVIOUS_DAEMON, the earlier daemon build"]
+#[cfg(target_os = "linux")]
+fn a_previous_daemon_ends_through_a_version_24_end() -> io::Result<()> {
+    let Some(previous) = std::env::var_os("SYNC_LAB_PREVIOUS_DAEMON") else {
+        return Ok(());
+    };
+    let previous = Path::new(&previous);
+    for command in ["stop", "start"] {
+        let sync = installed(Library::new(40))?;
+        sync.start()?;
+        sync.kill()?;
+        let programs = [("sync-daemon", "lab-daemon"), ("putio-sync", "lab-cli")];
+        for (name, binary) in programs {
+            let installed = sync.root.join(name);
+            fs::rename(&installed, installed.with_extension("current"))?;
+            fs::copy(previous.with_file_name(binary), &installed)?;
+        }
+        let started = sync.cli(&["start"])?;
+        assert_eq!(
+            (started.code, &*started.err),
+            (Some(0), ""),
+            "{command}: {started:?}"
+        );
+        sync.settles("the previous service did not start", 1)?;
+        for (name, _) in programs {
+            let installed = sync.root.join(name);
+            fs::rename(installed.with_extension("current"), &installed)?;
+        }
+        let ended = sync.cli(&[command])?;
+        assert_eq!(
+            (ended.code, &*ended.err),
+            (Some(0), ""),
+            "{command}: {ended:?}"
+        );
+        assert_eq!(
+            fs::read(sync.profile().join("owner.lock"))?.len(),
+            32,
+            "{command}: a saved Stop needs no marker"
+        );
+        if command == "start" {
+            assert_eq!(sync.cli(&["status"])?.code, Some(0), "{command}");
+            sync.settles("not one service", 1)?;
+            sync.stop()?;
+        } else {
+            assert_eq!(sync.cli(&["status"])?, off(OFF), "{command}");
+            sync.settles("the previous service stayed", 0)?;
         }
     }
     Ok(())

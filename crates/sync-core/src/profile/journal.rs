@@ -83,6 +83,11 @@ pub struct MediaTicket(u32);
 struct Ownership {
     owner: File,
     directory: File,
+    /// macOS takes a second, POSIX record lock on its own file. The lock is
+    /// process-wide and any close of a descriptor for this file releases it,
+    /// so this must stay its only descriptor and never be cloned or reopened.
+    #[cfg(target_os = "macos")]
+    _claim: File,
 }
 
 impl Drop for Ownership {
@@ -613,7 +618,7 @@ pub(super) fn mark_stop(root: &Path, expected: super::MarkStop) -> io::Result<()
     {
         return Err(changed());
     }
-    verify_owner(&file, &meta, expected)?;
+    verify_owner(root, &file, &meta, expected)?;
     let len = meta.len();
     if !(32..=33).contains(&len) {
         return Err(invalid());
@@ -628,7 +633,7 @@ pub(super) fn mark_stop(root: &Path, expected: super::MarkStop) -> io::Result<()
     } else if !pending_stop(&file)? {
         return Err(invalid());
     }
-    verify_owner(&file, &meta, expected)?;
+    verify_owner(root, &file, &meta, expected)?;
     let named = std::fs::symlink_metadata(&path)?;
     let profile_named = std::fs::symlink_metadata(root)?;
     if (named.dev(), named.ino()) != (meta.dev(), meta.ino())
@@ -642,10 +647,12 @@ pub(super) fn mark_stop(root: &Path, expected: super::MarkStop) -> io::Result<()
 }
 
 fn verify_owner(
+    root: &Path,
     file: &File,
     meta: &std::fs::Metadata,
     expected: super::MarkStop,
 ) -> io::Result<()> {
+    let _ = (root, meta);
     match file.try_lock() {
         Err(std::fs::TryLockError::WouldBlock) => (),
         Ok(()) => {
@@ -658,9 +665,13 @@ fn verify_owner(
     {
         check_peer(expected.peer, expected.peer_start, meta)?;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (expected.peer, expected.peer_start);
+        check_claim(root, expected)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (root, expected.peer, expected.peer_start);
     }
     Ok(())
 }
@@ -736,6 +747,138 @@ fn fdinfo_owns(info: &str, pid: i32) -> bool {
             && fields[3] == "WRITE"
             && fields[4].parse::<i32>().ok() == Some(pid)
     })
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AuditToken {
+    val: [u32; 8],
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "bsm")]
+unsafe extern "C" {
+    fn audit_token_to_pid(token: AuditToken) -> libc::pid_t;
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_pidpath_audittoken(
+        token: *mut AuditToken,
+        buffer: *mut libc::c_void,
+        size: u32,
+    ) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn unverified_at(root: &Path) -> io::Error {
+    io::Error::other(format!(
+        "Sync could not verify that the running service in \"{}\" owns the profile, so it left the service running and did not signal or save Stop. Transfers may continue. Find Sync in Activity Monitor and quit it, then run \"putio-sync stop\" again.",
+        root.display()
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn token_alive(token: AuditToken) -> bool {
+    let mut copy = token;
+    let mut path = [0_u8; libc::PATH_MAX as usize];
+    // SAFETY: the audit token came from the socket peer, and the buffer is
+    // writable for the length passed to the kernel.
+    unsafe { proc_pidpath_audittoken(&mut copy, path.as_mut_ptr().cast(), path.len() as u32) > 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn check_claim(root: &Path, expected: super::MarkStop) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let token = AuditToken {
+        val: expected.token,
+    };
+    // SAFETY: the audit token is the kernel value from the connected peer.
+    let pid = unsafe { audit_token_to_pid(token) };
+    if pid <= 1 || pid != expected.peer || !token_alive(token) {
+        return Err(unverified_at(root));
+    }
+    let unverified_by =
+        |error: io::Error| io::Error::other(format!("{} {error}", unverified_at(root)));
+    let path = root.join("owner.claim");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => unverified_at(root),
+            _ => unverified_by(error),
+        })?;
+    let meta = file.metadata().map_err(unverified_by)?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err(unverified_at(root));
+    }
+    let named = std::fs::symlink_metadata(&path).map_err(unverified_by)?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) || !token_alive(token) {
+        return Err(unverified_at(root));
+    }
+    let mut lock = libc::flock {
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+    };
+    // SAFETY: the descriptor is open and lock is a writable flock value.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } < 0 {
+        return Err(unverified_by(io::Error::last_os_error()));
+    }
+    if lock.l_type != libc::F_WRLCK as libc::c_short || lock.l_pid != pid {
+        return Err(unverified_at(root));
+    }
+    let named = std::fs::symlink_metadata(&path).map_err(unverified_by)?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) || !token_alive(token) {
+        return Err(unverified_at(root));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn lock_claim(root: &Path) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    let path = root.join("owner.claim");
+    super::check_place(&path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|error| super::name_closed(&path, error))?;
+    let meta = file.metadata()?;
+    check_file(&path, &meta)?;
+    let named = std::fs::symlink_metadata(&path)?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+        return Err(super::lasting(format!(
+            "The file \"{}\" changed while Sync was opening the profile. Try again.",
+            path.display()
+        )));
+    }
+    let lock = libc::flock {
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+    };
+    // SAFETY: the descriptor is open and lock is a valid flock value.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) } < 0 {
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN)) {
+            return Err(super::owned());
+        }
+        return Err(error);
+    }
+    Ok(file)
 }
 
 fn check_database_identity(root: &Path, expected: &[u8]) -> io::Result<()> {
@@ -862,6 +1005,8 @@ impl Journal {
             .map_err(unreadable)?;
         let directory = File::open(root)?;
         super::lock(&directory)?;
+        #[cfg(target_os = "macos")]
+        let claim = lock_claim(root)?;
         let location = crate::folders::directory_key(&directory)?;
         let path = root.canonicalize()?.join("runtime.sqlite");
         super::check_place(&path)?;
@@ -980,7 +1125,12 @@ impl Journal {
             db: Arc::new(Database {
                 connection: Mutex::new(db),
                 refusals: Mutex::default(),
-                ownership: Ownership { owner, directory },
+                ownership: Ownership {
+                    owner,
+                    directory,
+                    #[cfg(target_os = "macos")]
+                    _claim: claim,
+                },
             }),
             downloads,
         })

@@ -519,3 +519,119 @@ fn a_folder_that_is_not_recognized_can_be_the_right_one_later() -> io::Result<()
     drop(Profile::open(dir.path())?);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+fn claim_lock_of(path: &Path) -> io::Result<libc::flock> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut pipe = [0; 2];
+    // SAFETY: pipe receives two new descriptors.
+    if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the child only calls async-signal-safe descriptor operations.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: both descriptors came from pipe above.
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        return Err(error);
+    }
+    if child == 0 {
+        // SAFETY: the child uses only the preallocated path and descriptors.
+        unsafe {
+            libc::close(pipe[0]);
+            let fd = libc::open(path.as_ptr(), libc::O_RDONLY);
+            let mut lock = std::mem::zeroed::<libc::flock>();
+            lock.l_type = libc::F_WRLCK as libc::c_short;
+            lock.l_whence = libc::SEEK_SET as libc::c_short;
+            let result = if fd >= 0 {
+                let result = libc::fcntl(fd, libc::F_GETLK, &mut lock);
+                libc::close(fd);
+                result
+            } else {
+                -1
+            };
+            if result == 0 {
+                let bytes = std::slice::from_raw_parts(
+                    (&lock as *const libc::flock).cast::<u8>(),
+                    std::mem::size_of::<libc::flock>(),
+                );
+                let mut written = 0;
+                while written < bytes.len() {
+                    let count = libc::write(
+                        pipe[1],
+                        bytes[written..].as_ptr().cast(),
+                        bytes.len() - written,
+                    );
+                    if count <= 0 {
+                        break;
+                    }
+                    written += count as usize;
+                }
+            }
+            libc::close(pipe[1]);
+            libc::_exit(if result == 0 { 0 } else { 1 });
+        }
+    }
+    // SAFETY: the parent reads the fixed-size lock result and waits for its child.
+    unsafe {
+        libc::close(pipe[1]);
+    }
+    let mut lock = MaybeUninit::<libc::flock>::uninit();
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            lock.as_mut_ptr().cast::<u8>(),
+            std::mem::size_of::<libc::flock>(),
+        )
+    };
+    let mut got = 0;
+    while got < bytes.len() {
+        let count =
+            unsafe { libc::read(pipe[0], bytes[got..].as_mut_ptr().cast(), bytes.len() - got) };
+        if count <= 0 {
+            break;
+        }
+        got += count as usize;
+    }
+    unsafe {
+        libc::close(pipe[0]);
+    }
+    let mut status = 0;
+    let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+    assert_eq!(waited, child);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "claim probe failed"
+    );
+    assert_eq!(got, bytes.len());
+    // SAFETY: the child wrote a complete libc::flock value.
+    Ok(unsafe { lock.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_profile_holds_a_posix_claim_lock_for_its_lifetime() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "download_limit_kib = 100\n")?;
+    let profile = Profile::open(dir.path())?;
+    let claim = dir.path().join("owner.claim");
+    let lock = claim_lock_of(&claim)?;
+    assert_eq!(lock.l_type, libc::F_WRLCK as libc::c_short);
+    assert_eq!(lock.l_pid, std::process::id() as i32);
+    profile.stop(true)?;
+    profile.stop(false)?;
+    let _ = profile.runtime()?;
+    let again = claim_lock_of(&claim)?;
+    assert_eq!(again.l_type, libc::F_WRLCK as libc::c_short);
+    assert_eq!(again.l_pid, std::process::id() as i32);
+    drop(profile);
+    let gone = claim_lock_of(&claim)?;
+    assert_eq!(gone.l_type, libc::F_UNLCK as libc::c_short);
+    Ok(())
+}

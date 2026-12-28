@@ -32,9 +32,10 @@ const EXPIRED: &str =
 pub(crate) const SAVE: &str = "save this change and keeps the old settings";
 const DEFAULT_CONFIG: &str = "download_limit_kib = 1048576\n";
 /// The files that Sync itself keeps in the profile. A user can have others there.
-const FILES: [&str; 9] = [
+const FILES: [&str; 10] = [
     "config.pending",
     "config.toml",
+    "owner.claim",
     "owner.lock",
     "runtime.sqlite",
     "runtime.sqlite-journal",
@@ -309,6 +310,8 @@ pub fn save_stop(root: &Path, stopped: bool) -> io::Result<()> {
 pub struct MarkStop {
     pub peer: i32,
     pub peer_start: Option<u64>,
+    #[cfg(target_os = "macos")]
+    pub token: [u32; 8],
     pub profile_dev: u64,
     pub profile_ino: u64,
     pub lock_dev: u64,

@@ -20,9 +20,9 @@ pub const LOGIN_OFF: &str = "login.off";
 pub const LOGIN_PROMISED: &str = "login.promised";
 #[cfg(unix)]
 pub use unix::{
-    LOG, NO_PIDFD_OPEN, NO_PIDFD_SIGNAL, OLD_KERNEL, OWNED, PATIENCE, REFUSED, Responder, SOCKET,
-    STOPPED, UNUSED, call, call_or_end, call_with_progress, check_profile, process, received,
-    request, respond,
+    Ending, LOG, NO_PIDFD_OPEN, NO_PIDFD_SIGNAL, OLD_KERNEL, OWNED, PATIENCE, Peer, REFUSED,
+    Responder, SOCKET, STOPPED, Told, UNUSED, call, call_or_end, call_with_progress, check_profile,
+    process, received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -480,6 +480,40 @@ mod unix {
     /// Exit code of `sync-daemon`: no service ever ran with this profile.
     pub const UNUSED: i32 = 5;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Peer {
+        pub pid: i32,
+        #[cfg(target_os = "macos")]
+        pub token: [u32; 8],
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Ending {
+        None,
+        Cooperative,
+        Signaled,
+    }
+
+    pub struct Told {
+        pub reply: io::Result<Snapshot>,
+        pub ending: Ending,
+    }
+
+    #[cfg(target_os = "macos")]
+    mod audit {
+        use nix::libc;
+        use nix::sys::socket::audit_token_t;
+
+        #[link(name = "bsm")]
+        unsafe extern "C" {
+            pub fn audit_token_to_pid(token: audit_token_t) -> libc::pid_t;
+        }
+
+        unsafe extern "C" {
+            pub fn proc_signal_with_audittoken(token: *mut audit_token_t, signal: i32) -> i32;
+        }
+    }
+
     pub fn check_profile(profile: &Path) -> io::Result<()> {
         let meta = fs::symlink_metadata(profile)?;
         let path = profile.display();
@@ -557,13 +591,22 @@ mod unix {
     }
 
     fn exchange_with(
+        stream: UnixStream,
+        command: Command,
+        show: impl FnMut(usize),
+    ) -> io::Result<Snapshot> {
+        exchange_version_with(stream, wire::VERSION, command, show)
+    }
+
+    fn exchange_version_with(
         mut stream: UnixStream,
+        version: u16,
         command: Command,
         show: impl FnMut(usize),
     ) -> io::Result<Snapshot> {
         let adding = matches!(command, Command::Add { .. });
         let ends = matches!(command, Command::End);
-        send(&mut stream, command).map_err(ended)?;
+        wire::send_from(&mut stream, version, command).map_err(ended)?;
         let idle = *PATIENCE.get_or_init(|| Duration::from_secs(60));
         let mut stream = TimedStream {
             stream: &stream,
@@ -573,7 +616,7 @@ mod unix {
         let reply = if adding {
             wire::addition(&mut stream, show)?
         } else {
-            wire::receive::<Reply>(&mut stream)?
+            wire::receive_from::<Reply>(&mut stream, version)?
         };
         // The system closes the connection when the process of the service ends.
         while ends && stream.read(&mut [0]).is_ok_and(|count| count > 0) {}
@@ -592,22 +635,42 @@ mod unix {
         exchange_with(connect(profile)?, command, show)
     }
 
-    fn peer(stream: &UnixStream) -> io::Result<i32> {
-        use nix::sys::socket::{getsockopt, sockopt};
+    fn identify(stream: &UnixStream) -> io::Result<Peer> {
         #[cfg(target_os = "macos")]
-        let id = getsockopt(stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
+        {
+            use nix::sys::socket::{getsockopt, sockopt};
+            let token =
+                getsockopt(stream, sockopt::LocalPeerToken).map_err(|error| ended(error.into()))?;
+            let reported =
+                getsockopt(stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
+            // SAFETY: the kernel returned this audit token for the connected peer.
+            let pid = unsafe { audit::audit_token_to_pid(token) };
+            if pid <= 1 || pid != reported {
+                return Err(io::Error::other("Unexpected service identity."));
+            }
+            Ok(Peer {
+                pid,
+                token: token.val,
+            })
+        }
         #[cfg(target_os = "linux")]
-        let id = getsockopt(stream, sockopt::PeerCredentials)?.pid();
-        Ok(id)
+        {
+            use nix::sys::socket::{getsockopt, sockopt};
+            let credentials = getsockopt(stream, sockopt::PeerCredentials)
+                .map_err(|error| ended(error.into()))?;
+            Ok(Peer {
+                pid: credentials.pid(),
+            })
+        }
     }
 
     /// The process of the running service.
     pub fn process(profile: &Path) -> io::Result<i32> {
         let stream = connect(profile)?;
-        let id = peer(&stream)?;
+        let peer = identify(&stream)?;
         // The service logs a connection that asks nothing as a failure.
         let _ = exchange(stream, Command::Snapshot);
-        Ok(id)
+        Ok(peer.pid)
     }
 
     #[cfg(target_os = "linux")]
@@ -637,10 +700,28 @@ mod unix {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn clone_io(error: &io::Error) -> io::Error {
+        match error.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(error.kind(), error.to_string()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_start(pid: i32) -> Option<u64> {
+        if pid <= 1 {
+            return None;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(')')?;
+        fields.split_whitespace().nth(19)?.parse().ok()
+    }
+
     // Pin the socket peer before waiting for a reply. Its PID may already
     // belong to someone else by the time we send either signal.
     #[cfg(target_os = "linux")]
-    fn target(stream: &UnixStream, id: i32) -> io::Result<impl Fn(i32) -> bool + use<>> {
+    fn linux_fd(stream: &UnixStream, id: i32) -> io::Result<OwnedFd> {
         use nix::sys::socket::{getsockopt, sockopt};
         let mut fd: Option<OwnedFd> = None;
         if !OLD_KERNEL.get().copied().unwrap_or(false) {
@@ -676,8 +757,8 @@ mod unix {
                 fd = Some(unsafe { OwnedFd::from_raw_fd(raw as i32) });
             }
         }
-        let fd = match fd {
-            Some(fd) => fd,
+        match fd {
+            Some(fd) => Ok(fd),
             None => {
                 // Linux 5.1 and 5.2 have pidfd_send_signal but not pidfd_open.
                 // Its documented PID file descriptor is an open /proc/pid
@@ -697,67 +778,214 @@ mod unix {
                         }
                     })?;
                 // SAFETY: into_raw_fd gives ownership to the OwnedFd.
-                unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) }
+                Ok(unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) })
+            }
+        }
+    }
+
+    struct Pin {
+        peer: Peer,
+        #[cfg(target_os = "linux")]
+        fd: io::Result<OwnedFd>,
+        #[cfg(target_os = "linux")]
+        start: Option<u64>,
+    }
+
+    impl Pin {
+        fn new(stream: &UnixStream, peer: Peer) -> Self {
+            #[cfg(target_os = "linux")]
+            {
+                let fd = linux_fd(stream, peer.pid);
+                let start = process_start(peer.pid);
+                Self { peer, fd, start }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = stream;
+                Self { peer }
+            }
+        }
+
+        fn same_peer(&self, stream: &UnixStream) -> bool {
+            let Ok(other) = identify(stream) else {
+                return false;
+            };
+            if other.pid != self.peer.pid {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                other.token == self.peer.token
+            }
+            #[cfg(target_os = "linux")]
+            {
+                self.start.is_some() && process_start(other.pid) == self.start
+            }
+        }
+
+        fn ready(&self) -> io::Result<()> {
+            #[cfg(target_os = "linux")]
+            {
+                if let Err(error) = &self.fd {
+                    return Err(clone_io(error));
+                }
+                signal_available()?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = self;
+            }
+            Ok(())
+        }
+
+        fn signal(&self, signal: i32) -> io::Result<bool> {
+            #[cfg(target_os = "linux")]
+            {
+                let fd = match &self.fd {
+                    Ok(fd) => fd,
+                    Err(error) => return Err(clone_io(error)),
+                };
+                // SAFETY: fd stays open here; a null siginfo asks the
+                // kernel to supply the same information as kill(2).
+                let result = unsafe {
+                    nix::libc::syscall(
+                        nix::libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        signal,
+                        std::ptr::null::<nix::libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                Ok(result == 0)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut peer = nix::sys::socket::audit_token_t {
+                    val: self.peer.token,
+                };
+                // SAFETY: the token came from the kernel for the connected
+                // peer. The mutable copy is valid for the duration of the call.
+                Ok(unsafe { audit::proc_signal_with_audittoken(&mut peer, signal) == 0 })
+            }
+        }
+    }
+
+    /// End a responsive v24 service through its own protocol. Never send this
+    /// to a replacement peer: the reconnect must be the exact peer pinned before
+    /// the first exchange, and success requires a saved Stop and a closed socket.
+    fn cooperative_end(profile: &Path, pin: &Pin) -> io::Result<Snapshot> {
+        let mut stream = connect(profile)?;
+        if !pin.same_peer(&stream) {
+            return Err(io::Error::other(
+                "The service changed before Sync could end it.",
+            ));
+        }
+        wire::send_from(&mut stream, 24, Command::End).map_err(ended)?;
+        let idle = *PATIENCE.get_or_init(|| Duration::from_secs(60));
+        let mut stream = TimedStream {
+            stream: &stream,
+            deadline: Instant::now() + idle,
+            idle: Some(idle),
+        };
+        let reply = wire::receive_from::<Reply>(&mut stream, 24)?;
+        let snapshot = match reply {
+            Ok(snapshot) if snapshot.stopped => snapshot,
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "The earlier service did not save Stop. Transfers may continue.",
+                ));
+            }
+            Err(why) => {
+                return Err(io::Error::other(format!(
+                    "The earlier service did not save Stop: {why}"
+                )));
             }
         };
-        signal_available()?;
-        Ok(move |signal: i32| {
-            // SAFETY: fd stays open in this closure; a null siginfo asks the
-            // kernel to supply the same information as kill(2).
-            unsafe {
-                nix::libc::syscall(
-                    nix::libc::SYS_pidfd_send_signal,
-                    fd.as_raw_fd(),
-                    signal,
-                    std::ptr::null::<nix::libc::siginfo_t>(),
-                    0,
-                ) == 0
+        let mut byte = [0];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Err(io::Error::other(
+                        "The earlier service did not end after saving Stop. Transfers may continue.",
+                    ));
+                }
+                Err(error) => return Err(error),
             }
-        })
+        }
+        Ok(snapshot)
     }
 
     #[cfg(target_os = "macos")]
-    fn target(stream: &UnixStream, _id: i32) -> io::Result<impl Fn(i32) -> bool + use<>> {
-        use nix::sys::socket::{audit_token_t, getsockopt, sockopt};
-        unsafe extern "C" {
-            fn proc_signal_with_audittoken(token: *mut audit_token_t, signal: i32) -> i32;
-        }
-        let token = getsockopt(stream, sockopt::LocalPeerToken)?;
-        Ok(move |signal| {
-            let mut peer = token;
-            // SAFETY: the kernel supplied this audit token for the connected
-            // peer. The mutable copy is valid for the duration of the call.
-            unsafe { proc_signal_with_audittoken(&mut peer, signal) == 0 }
-        })
+    fn older_left_running(error: &io::Error) -> io::Error {
+        io::Error::other(format!(
+            "Sync could not stop the earlier service, so it left the service running. Transfers may continue. Find Sync in Activity Monitor and quit it, then run \"putio-sync stop\" again. {error}"
+        ))
     }
 
     /// Pin the peer and let `prepare` tie the profile to it before the exchange.
-    /// Give `ends` the peer PID and result, then run `before` and send SIGTERM if it accepts.
+    /// Give `ends` the peer PID and result, then try a cooperative v24 End or run
+    /// `before` and send SIGTERM if it accepts.
     pub fn call_or_end<P>(
         profile: &Path,
         command: Command,
         ends: impl FnOnce(i32, &io::Result<Snapshot>) -> bool,
-        prepare: impl FnOnce(i32) -> P,
-        before: impl FnOnce(i32, P) -> io::Result<()>,
-    ) -> io::Result<Snapshot> {
+        prepare: impl FnOnce(Peer) -> P,
+        before: impl FnOnce(Peer, P) -> io::Result<()>,
+    ) -> io::Result<Told> {
         let stream = connect(profile)?;
-        let id = peer(&stream)?;
-        let signal = target(&stream, id);
-        let prepared = prepare(id);
+        let peer = identify(&stream)?;
+        let pin = Pin::new(&stream, peer);
+        let prepared = prepare(peer);
         let result = exchange(stream, command);
-        if ends(id, &result) && id > 1 {
-            let signal = signal.map_err(|error| {
-                io::Error::other(format!(
-                    "Sync cannot safely signal the earlier service: {error}"
-                ))
-            })?;
-            before(id, prepared)?;
-            if signal(nix::libc::SIGTERM) {
-                // A suspended process takes the signal only when it goes on.
-                signal(nix::libc::SIGCONT);
+        if !ends(peer.pid, &result) || peer.pid <= 1 {
+            return Ok(Told {
+                reply: result,
+                ending: Ending::None,
+            });
+        }
+        if result.as_ref().err().and_then(wire::other_version) == Some(24) {
+            match cooperative_end(profile, &pin) {
+                Ok(snapshot) => {
+                    return Ok(Told {
+                        reply: Ok(snapshot),
+                        ending: Ending::Cooperative,
+                    });
+                }
+                Err(error) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        return Err(older_left_running(&error));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = error;
+                    }
+                }
             }
         }
-        result
+        pin.ready().map_err(|error| {
+            io::Error::other(format!(
+                "Sync cannot safely signal the earlier service: {error}"
+            ))
+        })?;
+        before(peer, prepared)?;
+        if pin.signal(nix::libc::SIGTERM)? {
+            // A suspended process takes the signal only when it goes on.
+            let _ = pin.signal(nix::libc::SIGCONT);
+        }
+        Ok(Told {
+            reply: result,
+            ending: Ending::Signaled,
+        })
     }
 
     pub struct Responder(UnixStream);
