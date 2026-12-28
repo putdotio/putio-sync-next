@@ -122,6 +122,10 @@ Then it changes nothing for three minutes and checks that the daemon is still ru
 It uploads the fourth file and requires that Sync gets it without a command, within two minutes.
 It reports when it first saw bytes of that file and when the file appeared at its final path.
 If it missed the private copy, arrival gives only an upper bound on when the download started.
+For a slow arrival, set `SYNC_LAB_TIMELINE=1` on the lab command during an approved run.
+Times are approximate milliseconds from the end of the last upload. Negative times include the quiet period.
+`WaitMs` is the scheduled wait. `Download` marks the request, and `Deferred` means publication had to wait.
+The lab keeps at most 128 events. If `lost` is nonzero, the trace can omit steps.
 It reports disconnects in the daemon log through the file's arrival. A reconnect can also trigger a check.
 It ends the daemon before deleting that file by ID. First it checks that the root still holds the exact run folder
 and that the file in it still matches by name, ID and type. An ambiguous name stops the delete.
