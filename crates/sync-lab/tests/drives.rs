@@ -612,6 +612,255 @@ fn other_folders_change_while_a_drive_is_away_and_after_it_comes_back() -> io::R
 
 #[test]
 #[ignore = "mounts drives with sudo"]
+fn a_new_mount_folder_after_a_restart_leaves_other_drives_available() -> io::Result<()> {
+    mount_folder(false)
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn a_missing_bind_mount_can_hide_a_second_drive() -> io::Result<()> {
+    mount_folder(true)
+}
+
+fn mount_folder(same_volume: bool) -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let volatile = base.join("run");
+    let mounts = volatile.join("media");
+    let connect = |name: &str| -> io::Result<Mount> {
+        let at = mounts.join(name);
+        fs::create_dir_all(&at)?;
+        root(&["mount", "-t", "tmpfs", "-o", "mode=777", "tmpfs", text(&at)])?;
+        Ok(Mount { at, device: None })
+    };
+    let source = base.join("outer");
+    let start = || -> io::Result<Mount> {
+        if same_volume {
+            fs::create_dir_all(&source)?;
+            return bind(&source, &volatile);
+        }
+        root(&[
+            "mount",
+            "-t",
+            "tmpfs",
+            "-o",
+            "mode=777",
+            "tmpfs",
+            text(&volatile),
+        ])?;
+        let at = volatile.clone();
+        Ok(Mount { at, device: None })
+    };
+    fs::create_dir(&volatile)?;
+    let mut library = Library::new(44);
+    let [films, docs, shows] = ["Films", "Docs", "Shows"].map(|name| library.folder(0, name));
+    let lab = Lab::new(DAEMON, library)?;
+    let mut run = start()?;
+    let mut first = connect("first")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    add(&daemon, films, &mounts.join("first/films"))?;
+    daemon.kill()?;
+    first.end()?;
+    run.end()?;
+
+    // Both mounts are gone. Restoring the outer one would hide this drive.
+    let mut exposed = connect("second")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let docs_here = mounts.join("second/docs");
+    assert!(
+        matches!(
+            ask(&daemon, docs, &docs_here)?,
+            Answer::Refused(Refusal::OtherPair { .. })
+        ),
+        "accepted a drive below a missing outer mount"
+    );
+    assert!(!docs_here.try_exists()?);
+    daemon.kill()?;
+    exposed.end()?;
+
+    let _run = start()?;
+    let _second = connect("second")?;
+    fs::create_dir_all(mounts.join("first"))?;
+    if !same_volume {
+        // An older binding does not say whether `media` was a bind mount.
+        let db = lab.profile().join("sync.db");
+        let saved = fs::read_to_string(&db)?;
+        let (header, json) = saved.split_once('\0').expect("checkpoint");
+        let mut checkpoint: serde_json::Value = serde_json::from_str(json)?;
+        let binding = checkpoint["bindings"][ACCOUNT.to_string()]["Films"]
+            .as_object_mut()
+            .expect("saved Films binding");
+        assert!(binding.remove("mounts").is_some());
+        fs::write(&db, format!("{header}\0{checkpoint}"))?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        assert!(matches!(
+            ask(&daemon, docs, &docs_here)?,
+            Answer::Refused(Refusal::OtherPair { .. })
+        ));
+        daemon.kill()?;
+        fs::write(db, saved)?;
+    }
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let hidden = ask(&daemon, shows, &mounts.join("first/shows"))?;
+    assert!(
+        matches!(&hidden, Answer::Refused(Refusal::OtherPair { .. })),
+        "{hidden:?}"
+    );
+    let _nested = connect("first/nested")?;
+    let nested = ask(&daemon, shows, &mounts.join("first/nested/shows"))?;
+    assert!(
+        matches!(&nested, Answer::Refused(Refusal::OtherPair { .. })),
+        "expected a refusal under the missing mount"
+    );
+    add(&daemon, docs, &docs_here)?;
+    daemon.kill()
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn a_missing_bind_inside_a_recreated_mount_can_hide_a_second_drive() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run = temp.path().canonicalize()?.join("run");
+    let media = run.join("media");
+    let source = run.join("source");
+    let connect = |at: &Path| -> io::Result<Mount> {
+        fs::create_dir_all(at)?;
+        root(&["mount", "-t", "tmpfs", "-o", "mode=777", "tmpfs", text(at)])?;
+        Ok(Mount {
+            at: at.to_owned(),
+            device: None,
+        })
+    };
+    let mut library = Library::new(44);
+    let films = library.folder(0, "Films");
+    let docs = library.folder(0, "Docs");
+    let lab = Lab::new(DAEMON, library)?;
+    {
+        let _run = connect(&run)?;
+        fs::create_dir(&source)?;
+        let _media = bind(&source, &media)?;
+        let _first = connect(&media.join("first"))?;
+        let daemon = lab.headless(&lab.cloud.token())?;
+        add(&daemon, films, &media.join("first/films"))?;
+        daemon.kill()?;
+    }
+    let _run = connect(&run)?;
+    let second = media.join("second");
+    let _second = connect(&second)?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let result = ask(&daemon, docs, &second.join("docs"))?;
+    if let Answer::Add(added) = &result {
+        daemon.call(Command::Apply {
+            token: added.token.clone(),
+        })?;
+        assert!(second.join("docs").try_exists()?);
+        eprintln!("Add and Apply created second/docs");
+    }
+    daemon.kill()?;
+    fs::create_dir(&source)?;
+    let mut restored = bind(&source, &media)?;
+    assert!(!second.try_exists()?);
+    restored.end()?;
+    assert!(second.try_exists()?);
+    assert!(
+        matches!(result, Answer::Refused(Refusal::OtherPair { .. })),
+        "restoring the bind hid a drive accepted by Add"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
+fn a_returning_drive_resumes_only_its_missing_bytes() -> io::Result<()> {
+    let mut case = Case::new(Kind::Ext4, Place::Folder)?;
+    let second = Drive::new(Kind::Ext4)?;
+    let docs = second.top().join("docs");
+    let cloud = &case.lab.cloud;
+    let ranges = || {
+        cloud
+            .take_requests()
+            .into_iter()
+            .filter_map(|line| {
+                line.strip_prefix("GET https://s1.put.io/download/")
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+    };
+    cloud.take_requests();
+    let (movie, remote, note) = cloud.library(|library| {
+        let remote = library.folder(0, "Docs");
+        (
+            library.file(case.remote, "movie", 500_000),
+            remote,
+            library.file(remote, "note", 300),
+        )
+    });
+    let expected = cloud.library(|library| library.bytes(movie))?;
+    let film = case.local.join("movie");
+    cloud.hold();
+    let daemon = case.start()?;
+    let stage = || -> io::Result<Option<PathBuf>> {
+        for dir in fs::read_dir(&case.local)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(dir.path())? {
+                let path = file?.path();
+                if path.extension().is_some_and(|ext| ext == "stage") && path.metadata()?.len() > 0
+                {
+                    return Ok(Some(path));
+                }
+            }
+        }
+        Ok(None)
+    };
+    wait("no partial download", || stage().unwrap().is_some());
+    daemon.kill()?;
+    cloud.release();
+    let partial = stage()?.expect("the partial download survived the kill");
+    let inode = partial.metadata()?.ino();
+    let prefix = fs::read(&partial)?;
+    let offset = prefix.len();
+    assert!((1..expected.len()).contains(&offset));
+    assert_eq!(prefix, expected[..offset]);
+    assert_eq!(ranges(), [format!("{movie} bytes=0-")]);
+    assert!(!film.try_exists()?);
+    case.drive.disconnect()?;
+    let daemon = case.start()?;
+    add(&daemon, remote, &docs)?;
+    wait("second drive stalled", || docs.join("note").exists());
+    assert_eq!(
+        fs::read(docs.join("note"))?,
+        cloud.library(|lib| lib.bytes(note))?
+    );
+    assert_eq!(ranges(), [format!("{note} bytes=0-")]);
+    assert!(fs::read_dir(&case.drive.at)?.next().is_none());
+
+    case.drive.connect(&case.drive.image.clone(), None)?;
+    wait("movie did not resume", || film.exists());
+    assert_eq!(film.metadata()?.ino(), inode);
+    assert_eq!(fs::read(&film)?, expected);
+    daemon.kill()?;
+    assert_eq!(ranges(), [format!("{movie} bytes={offset}-")]);
+    let daemon = case.start()?;
+    wait("both pairs checked after restart", || {
+        let status = daemon.call(Command::Snapshot).unwrap();
+        status.folders.is_some_and(|folders| {
+            folders.pairs.len() == 2
+                && folders.pairs.iter().all(|pair| {
+                    pair.downloads.is_none() && pair.state == Some(sync_client::State::UpToDate)
+                })
+        })
+    });
+    daemon.kill()?;
+    assert_eq!(ranges(), Vec::<String>::new());
+    assert_eq!(film.metadata()?.ino(), inode);
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts drives with sudo"]
 fn two_pairs_stop_when_a_mount_puts_one_inside_the_other() -> io::Result<()> {
     let mut library = Library::new(42);
     let films = library.folder(0, "Films");
