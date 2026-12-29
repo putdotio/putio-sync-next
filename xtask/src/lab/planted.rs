@@ -110,6 +110,17 @@ const ACCESS: &str =
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
     Bug {
+        breaks: WAIT,
+        name: "stop leaves a finished move without a record",
+        file: SERVICE,
+        from: "profile.drain_move(LAST_MOVE)",
+        to: "profile.drain_move(Duration::ZERO)",
+        catch: Catch::Test(
+            "move_wait",
+            "ending_the_service_during_a_move_leaves_nothing_unresolved",
+        ),
+    },
+    Bug {
         breaks: FILES,
         name: "a failed listing keeps a move confirmation",
         file: DOWNLOADS,

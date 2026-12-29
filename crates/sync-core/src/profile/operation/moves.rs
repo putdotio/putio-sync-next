@@ -299,6 +299,22 @@ impl Profile {
         self.settle_move_with(account, &mut |_| Ok(()))
     }
 
+    /// Wait up to `limit` for the reply to a submitted move and record it. After this
+    /// process ends, nothing can tell whether the move is over.
+    pub fn drain_move(&mut self, limit: std::time::Duration) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + limit;
+        while self.moving.is_some() {
+            if let Some((_, _, result)) = self.settle_move(None) {
+                return result;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
     pub(in crate::profile) fn settle_move_with(
         &mut self,
         account: Option<u64>,

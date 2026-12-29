@@ -390,7 +390,7 @@ fn serve(
             }
         };
         if let Ok((Command::End, response)) = incoming {
-            end(&profile, response);
+            end_after_move(&mut profile, response);
         }
         if let Ok((
             Command::CancelDownload {
@@ -570,7 +570,7 @@ fn serve(
                 let stopping = matches!(command, Command::Stop);
                 let reply = dispatch(command, &mut response);
                 if stopping && reply.is_err() {
-                    end(&profile, response);
+                    end_after_move(&mut profile, response);
                 }
                 response.reply(reply)
             }
@@ -580,6 +580,20 @@ fn serve(
             eprintln!("Service connection closed: {}", error.kind());
         }
     }
+}
+
+/// How long an ending service waits for the reply to a submitted move.
+const LAST_MOVE: Duration = Duration::from_secs(1);
+
+/// Only this process can record that a submitted move ended. A local drive answers at
+/// once. Save Stop first, and never let a stalled drive hold it.
+fn end_after_move(profile: &mut Profile, response: Responder) -> ! {
+    if profile.stop_on_exit().is_ok()
+        && let Err(error) = profile.drain_move(LAST_MOVE)
+    {
+        eprintln!("Cannot record the last move: {error}");
+    }
+    end(profile, response)
 }
 
 /// End current work even when the saved choice cannot be verified. Only

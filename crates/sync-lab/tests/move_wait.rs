@@ -306,6 +306,47 @@ fn verification_allows_stop_start_and_sibling_downloads() -> io::Result<()> {
     run(false, Action::Verify, Change::None)
 }
 
+/// The command line ends the service. The next one has to know how the move went.
+#[test]
+fn ending_the_service_during_a_move_leaves_nothing_unresolved() -> io::Result<()> {
+    let mut cloud = Library::new(418);
+    let films = cloud.folder(0, "Films");
+    let file = cloud.file(films, "old", 1024);
+    let expected = cloud.bytes(file)?;
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), cloud)?;
+    lab.downloads = Some((2, Duration::from_millis(300)));
+    let local = lab.local("films")?;
+    let gate = lab.profile().parent().unwrap().join("secrets.move");
+    let current = |daemon: &sync_lab::Daemon| -> io::Result<bool> {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        Ok(folders.is_some_and(|f| f.pairs[0].state == Some(State::UpToDate)))
+    };
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("films", &local, films)?;
+    wait("initial download", || current(&daemon))?;
+    daemon.kill()?;
+    fs::write(&gate, local.join("old").metadata()?.ino().to_string())?;
+    lab.cloud.library(|l| l.rename(file, "new"))?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    wait("submitted rename", || {
+        gate.with_extension("submitted").try_exists()
+    })?;
+    thread::scope(|scope| -> io::Result<()> {
+        let end = scope.spawn(|| sync_client::call(&lab.profile(), Command::End));
+        thread::sleep(Duration::from_millis(200));
+        fs::write(gate.with_extension("release"), [])?;
+        assert!(end.join().unwrap()?.stopped);
+        Ok(())
+    })?;
+    let _ = daemon.kill();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    assert!(!daemon.call(Command::Start)?.stopped);
+    wait("the pair goes on after Start", || current(&daemon))?;
+    assert_eq!(fs::read(local.join("new"))?, expected);
+    assert!(!local.join("old").try_exists()?);
+    Ok(())
+}
+
 #[test]
 fn open_stop() -> io::Result<()> {
     run(false, Action::Stop, Change::None)
