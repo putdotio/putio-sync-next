@@ -168,17 +168,21 @@ impl Window {
             return;
         };
         let pair = &pairs[self.index];
-        if pair.unavailable.is_some() || pair.state == Some(State::Unavailable) {
+        let unavailable = pair.unavailable.is_some() || pair.state == Some(State::Unavailable);
+        let restoring = matches!(self.recovery, Recovery::Restoring);
+        if restoring {
+            self.failed = result.is_err() && !unavailable && self.filter != Filter::Issues;
+        }
+        if unavailable {
             self.recovery = Recovery::Idle;
             return;
         }
-        if matches!(self.recovery, Recovery::Restoring) {
+        if restoring {
             // A lost reply can still mean acceptance. Refresh, never replay the click.
             if self.filter == Filter::Issues {
                 self.load_files(*account, pair.name.clone(), result.is_err(), 5);
             } else {
                 self.recovery = Recovery::Idle;
-                self.failed = result.is_err();
             }
             return;
         }

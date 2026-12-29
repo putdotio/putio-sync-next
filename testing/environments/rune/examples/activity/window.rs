@@ -374,11 +374,10 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_stopped_service_can_still_have_an_unfinished_move() {
-        let snapshot = Snapshot {
-            stopped: true,
-            warning: Some(sync_client::MOVE_PENDING.into()),
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            stopped: false,
+            warning: None,
             cursor: 1,
             operation: None,
             account: None,
@@ -390,15 +389,23 @@ mod tests {
             problems: 0,
             folders: None,
             answer: None,
+        }
+    }
+
+    #[test]
+    fn a_stopped_service_can_still_have_an_unfinished_move() {
+        let snapshot = Snapshot {
+            stopped: true,
+            warning: Some(sync_client::MOVE_PENDING.into()),
+            ..snapshot()
         };
         assert!(
             matches!(activity(snapshot), Activity::Stopped(Some(w)) if w == sync_client::MOVE_PENDING)
         );
     }
 
-    #[test]
-    fn a_disconnected_folder_can_pause_but_cannot_resume() {
-        let mut pair = Pair {
+    fn films() -> Pair {
+        Pair {
             name: "Films".into(),
             local: "/media/Films".into(),
             remote: 2,
@@ -407,13 +414,64 @@ mod tests {
             download_limit_kib: None,
             exclude: vec![],
             paused: false,
-            unavailable: Some("Reconnect the drive".into()),
+            unavailable: None,
             waiting_for_open: false,
             too_large: false,
-            state: Some(State::Unavailable),
+            state: Some(State::UpToDate),
             files: None,
-            problems: 1,
+            problems: 0,
             downloads: None,
+        }
+    }
+
+    #[test]
+    fn a_confirmed_retry_clears_a_restore_warning_from_another_tab() {
+        let next = Activity::Folders {
+            account: 1,
+            revision: 1,
+            pairs: vec![films()],
+            files: vec![],
+            warning: None,
+        };
+        let (send, commands) = sync_channel(1);
+        let mut window = Window {
+            commands: Some(send),
+            recovery: restore::Recovery::Restoring,
+            filter: view::Filter::All,
+            ..Window::default()
+        };
+        window.recovery_reply(&next, Err(std::io::Error::other("expired")));
+        assert!(window.failed);
+        assert!(commands.try_recv().is_err());
+
+        window.filter = view::Filter::Issues;
+        window.recovery = restore::Recovery::Restoring;
+        window.recovery_reply(&next, Ok(snapshot()));
+        assert!(!window.failed);
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::Plan { account: 1, name }) if name == "Films")
+        );
+
+        let mut disconnected = next;
+        let Activity::Folders { pairs, .. } = &mut disconnected else {
+            unreachable!();
+        };
+        pairs[0].unavailable = Some("Reconnect the drive".into());
+        window.pending = false;
+        window.failed = true;
+        window.recovery = restore::Recovery::Restoring;
+        window.recovery_reply(&disconnected, Ok(snapshot()));
+        assert!(!window.failed);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_disconnected_folder_can_pause_but_cannot_resume() {
+        let mut pair = Pair {
+            unavailable: Some("Reconnect the drive".into()),
+            state: Some(State::Unavailable),
+            problems: 1,
+            ..films()
         };
         assert!(can_toggle(&pair));
         pair.paused = true;
