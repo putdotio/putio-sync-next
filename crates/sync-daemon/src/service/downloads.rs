@@ -1114,9 +1114,19 @@ impl Downloads {
             return Ok(());
         }
         let wanted = profile.download_pairs(account)?;
-        self.recent.clear();
         self.pace.set(profile.current()?.1);
         let mut old = std::mem::take(&mut self.pairs);
+        // Activity rows carry only the pair name. Check both folders before reusing it.
+        let same_account = self.current.is_some_and(|(id, _)| id == account);
+        self.recent.retain(|row| {
+            let Some(pair) = old.get(&row.pair) else {
+                return false;
+            };
+            same_account
+                && wanted
+                    .iter()
+                    .any(|(name, settings)| *name == row.pair && pair.connects(settings))
+        });
         for (name, mut settings) in wanted {
             let limit = settings.download_limit_kib.take();
             let kept = old.remove(&name).filter(|pair| pair.connects(&settings));
@@ -2473,32 +2483,20 @@ pub(super) enum Noise {
 }
 
 #[cfg(test)]
-pub(super) fn exercise_pairs(
-    owner: &mut Owner,
-    profile: &mut Profile,
-    runtime: &Runtime,
-    inbox: &Inbox,
-    noise: Noise,
-    post: impl Fn(u64, u64),
-) -> io::Result<()> {
+const PAIRS: [(&str, u64); 2] = [("films", 10), ("shows", 20)];
+
+#[cfg(test)]
+fn two_pairs(base: &std::path::Path) -> io::Result<(Profile, Source)> {
     use putio_sdk::FileId;
     use sync_core::folders::{Catalog, Entry};
 
-    let schedule = Schedule::SHIPPED;
-    let mut initial = Downloads::new(Some(schedule));
-    assert_eq!(initial.step(owner, profile, runtime, inbox)?, NOW);
-    let mut downloads = Downloads::new(Some(schedule));
-    downloads.route = initial.route;
-    let dir = tempfile::tempdir()?;
-    let base = dir.path().canonicalize()?;
     let root = base.join("profile");
     std::fs::create_dir(&root)?;
     let mut profile = Profile::open(&root)?;
     let (revision, limit) = profile.current()?;
     let mut config = format!("download_limit_kib = {limit}\n");
     let mut entries = Vec::new();
-    let pairs = [("films", 10), ("shows", 20)];
-    for (name, remote) in pairs {
+    for (name, remote) in PAIRS {
         let local = base.join(name);
         std::fs::create_dir(&local)?;
         config.push_str(&format!(
@@ -2519,7 +2517,7 @@ pub(super) fn exercise_pairs(
             version: None,
         });
     }
-    let roots = pairs.map(|(_, id)| FileId::new(id));
+    let roots = PAIRS.map(|(_, id)| FileId::new(id));
     let catalog = Catalog::new(7, entries)?.with_complete_trees(&roots)?;
     let source = Source::new(catalog, [(11, vec![]), (21, vec![])].into())?;
     let token = profile
@@ -2527,6 +2525,74 @@ pub(super) fn exercise_pairs(
         .token
         .clone();
     profile.apply(&source.catalog, &token, |_| Ok(()))?;
+    Ok((profile, source))
+}
+
+#[test]
+fn recent_activity_survives_settings_changes_only_for_the_same_pair() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let (mut profile, source) = two_pairs(&base)?;
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    downloads.reload(&mut profile, 7)?;
+    for (name, remote) in PAIRS {
+        let pair = downloads.pairs.get_mut(name).unwrap();
+        pair.source = Some(source.clone());
+        let mut tally = Tally::default();
+        tally.missing.insert(remote + 1, "first".into());
+        pair.tally = Some(tally);
+        pair.arrived(remote + 1, name, &mut downloads.recent);
+    }
+    let activity = |downloads: &Downloads, profile: &Profile| -> io::Result<_> {
+        let view = super::glance(profile, Some(&source.catalog), None, None)?;
+        Ok(downloads.activity(profile, &view.folders.unwrap()))
+    };
+    let before = activity(&downloads, &profile)?;
+    assert_eq!(before.len(), 2);
+    let (revision, limit) = profile.current()?;
+    profile.set_limit(revision, if limit == 100 { 200 } else { 100 }, |_| Ok(()))?;
+    downloads.reload(&mut profile, 7)?;
+    assert_eq!(activity(&downloads, &profile)?, before);
+
+    profile.pause(&source.catalog, profile.current()?.0, "films", true)?;
+    downloads.reload(&mut profile, 7)?;
+    assert_eq!(activity(&downloads, &profile)?, &before[..1]);
+    assert_eq!(downloads.recent.len(), 1);
+    assert_eq!(downloads.recent[0].pair, "shows");
+
+    let config = format!(
+        "download_limit_kib = {}\n[folders.7.pairs.shows]\nlocal = {:?}\nremote = 10\nmode = 'download'\n",
+        profile.current()?.1,
+        base.join("shows")
+    );
+    let token = profile
+        .preview(&source.catalog, profile.current()?.0, config)?
+        .token
+        .clone();
+    profile.apply(&source.catalog, &token, |_| Ok(()))?;
+    downloads.reload(&mut profile, 7)?;
+    assert!(downloads.recent.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn exercise_pairs(
+    owner: &mut Owner,
+    profile: &mut Profile,
+    runtime: &Runtime,
+    inbox: &Inbox,
+    noise: Noise,
+    post: impl Fn(u64, u64),
+) -> io::Result<()> {
+    let schedule = Schedule::SHIPPED;
+    let mut initial = Downloads::new(Some(schedule));
+    assert_eq!(initial.step(owner, profile, runtime, inbox)?, NOW);
+    let mut downloads = Downloads::new(Some(schedule));
+    downloads.route = initial.route;
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let (mut profile, source) = two_pairs(&base)?;
+    let pairs = PAIRS;
     downloads.reload(&mut profile, 7)?;
     for (name, _) in pairs {
         let pair = downloads.pairs.get_mut(name).unwrap();
