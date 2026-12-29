@@ -292,6 +292,23 @@ fn describe(snapshot: Snapshot) -> String {
     text
 }
 
+fn tui_args(line: &str) -> Vec<String> {
+    // Only preview takes a path, which can contain spaces.
+    if line.starts_with("folders preview ") {
+        line.splitn(5, ' ').map(str::to_owned).collect()
+    } else {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+}
+
+#[test]
+fn a_preview_path_can_still_contain_spaces() {
+    assert_eq!(
+        tui_args("folders preview 7 12 /my files/new config.toml"),
+        ["folders", "preview", "7", "12", "/my files/new config.toml"]
+    );
+}
+
 fn watch(service: &Service) -> io::Result<()> {
     let profile = service.profile();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -353,8 +370,7 @@ fn watch(service: &Service) -> io::Result<()> {
                 if lost.is_some() {
                     message.push_str("\nThis command was not sent, because Sync is not running.");
                 } else if line.trim() != "status" {
-                    let args: Vec<_> = line.splitn(5, ' ').map(str::to_owned).collect();
-                    match folder_command(&args).and_then(|cmd| Ok(call(profile, cmd)?)) {
+                    match folder_command(&tui_args(&line)).and_then(|cmd| Ok(call(profile, cmd)?)) {
                         Ok(snapshot) => {
                             proposal = snapshot.folders.is_some().then_some(snapshot);
                         }
