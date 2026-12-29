@@ -551,16 +551,20 @@ fn cancel_request(
 ) -> io::Result<()> {
     let source = pair.source.as_ref().ok_or_else(changed_download)?;
     let result = profile.cancel(account, request, || Ok(source.clone()), |_| Ok(()));
+    resurvey_after_cancel(pair);
+    if !matches!(result?.outcome, sync_core::profile::Outcome::Cancelled) {
+        return Err(changed_download());
+    }
+    Ok(())
+}
+
+fn resurvey_after_cancel(pair: &mut Pair) {
     pair.scan = Default::default();
     if pair.current_plan() {
         pair.plan = Plan::NeedsComparison;
     }
     pair.survey = Some(Instant::now());
     pair.queue_id = None;
-    if !matches!(result?.outcome, sync_core::profile::Outcome::Cancelled) {
-        return Err(changed_download());
-    }
-    Ok(())
 }
 
 pub(super) struct Downloads {
@@ -683,11 +687,10 @@ impl Downloads {
             return Err(changed_download());
         }
         let source = pair.source.as_ref().ok_or_else(changed_download)?;
-        let request = profile
-            .request_download(source, name, file, |_| Ok(()))?
-            .ok_or_else(changed_download)?;
+        let result = profile.cancel_queued_download(source, name, file);
+        resurvey_after_cancel(pair);
+        result?;
         pair.next.retain(|entry| entry != &next);
-        cancel_request(profile, account, pair, &request)?;
         Ok(None)
     }
 

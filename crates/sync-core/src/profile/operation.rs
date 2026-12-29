@@ -1107,6 +1107,7 @@ impl Profile {
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
         let (mut op, dir) = self.planned_download(source, pair, remote, request, download)?;
+        self.check_download_overlap(&op)?;
         let key = (op.pair_key()?, remote);
         let scratch = self.prepare_scratch(&mut op, &dir)?;
         self.check_space(&op, &scratch, 0)?;
@@ -1169,7 +1170,6 @@ impl Profile {
         }
         op.validate(request)?;
         op.original(&self.seen, &poll)?;
-        self.check_download_overlap(&op)?;
         Ok((op, poll.dir))
     }
 
@@ -1419,8 +1419,8 @@ impl Profile {
             let other = self.journal.get(id)?.ok_or_else(stale)?;
             let shared = || {
                 let names = other.resources();
-                // A queued cancellation in an absent folder has only its path. An
-                // earlier request can still hold the name in the vanished folder.
+                // A pending request still holds the name if its folder disappears
+                // or another directory takes its place before cancellation.
                 let together = if op.outcome == Outcome::Cancelled {
                     op.place() == other.place()
                 } else {

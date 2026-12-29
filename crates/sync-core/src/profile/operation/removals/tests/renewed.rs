@@ -198,6 +198,31 @@ fn queued_cancellation_respects_a_pending_name_in_a_vanished_folder() -> io::Res
 }
 
 #[test]
+fn queued_cancellation_respects_a_pending_name_in_a_recreated_folder() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = folder([90, 91], &[OLD])?;
+    let request = pair.request(2)?;
+    // Keep the original directory alive so the replacement cannot reuse its inode.
+    let path = pair.local.join("Shows/Old");
+    std::fs::rename(&path, pair.local.join("Shows/Previous"))?;
+    std::fs::create_dir(&path)?;
+    pair.catalog = folder([92, 93], &[NEW])?;
+    let source = pair.source()?;
+    let before = pair.profile.runtime()?;
+    let error = pair
+        .profile
+        .cancel_queued_download(&source, "films", 3)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(pair.profile.runtime()?, before);
+    assert_eq!(
+        pair.profile.operation(7, &request)?.outcome,
+        Outcome::Intent
+    );
+    Ok(())
+}
+
+#[test]
 fn queued_cancellation_refuses_a_pending_request_or_a_new_occupant() -> io::Result<()> {
     let mut pair = Pair::new(&FILES)?;
     let source = pair.source()?;

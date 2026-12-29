@@ -1002,7 +1002,6 @@ impl Profile {
                     retry: None,
                     subfolder: Some(folder.clone()),
                 };
-                self.check_download_overlap(&op)?;
                 let (root, dir) =
                     self.bindings
                         .open(&self.root, &settings, catalog.account(), pair)?;
@@ -1014,6 +1013,7 @@ impl Profile {
                 op
             }
         };
+        self.check_download_overlap(&op)?;
         let key = (op.pair_key()?, id);
         self.journal.insert(&op)?;
         self.running.forget_attempts(&key);
