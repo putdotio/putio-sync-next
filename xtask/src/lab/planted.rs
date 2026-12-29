@@ -1269,6 +1269,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("downloads", "a_missing_drive_waits_and_is_never_recreated"),
     },
     Bug {
+        breaks: "a folder limit applies to downloads already running",
+        name: "a running download ignores a new folder limit",
+        file: DOWNLOADS,
+        from: "pair.pace.set(limit.unwrap_or(FULL));",
+        to: "let _ = limit;",
+        catch: Catch::Test("progress", "changing_a_folder_limit_keeps_the_active_download"),
+    },
+    Bug {
         breaks: "the status counts each file once",
         name: "a file that starts after a failure still counts as waiting",
         file: DOWNLOADS,

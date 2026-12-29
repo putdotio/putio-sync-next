@@ -1322,6 +1322,16 @@ fn handle(
             profile.set_limit(revision, kib, save)?;
             None
         }
+        Command::SetFolderLimit {
+            account,
+            revision,
+            name,
+            kib,
+        } => {
+            folders::check_account(require()?, account)?;
+            profile.set_folder_limit(account, revision, &name, kib, save)?;
+            None
+        }
     };
     let (revision, download_limit_kib) = profile.current()?;
     let (cursor, stopped) = profile.runtime()?;

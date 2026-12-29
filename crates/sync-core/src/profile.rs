@@ -1638,11 +1638,36 @@ impl Profile {
         kib: u32,
         observe: impl FnMut(SavePhase) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.edit_limit(revision, |text| limit::edit(text, kib), observe)
+    }
+
+    /// Set a pair's download limit, or clear it to use only the global limit.
+    pub fn set_folder_limit(
+        &mut self,
+        account: u64,
+        revision: u64,
+        name: &str,
+        kib: Option<u32>,
+        observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.edit_limit(
+            revision,
+            |text| limit::edit_folder(text, account, name, kib),
+            observe,
+        )
+    }
+
+    fn edit_limit(
+        &mut self,
+        revision: u64,
+        edit: impl FnOnce(&str) -> io::Result<String>,
+        observe: impl FnMut(SavePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.refresh()?;
         if revision != self.revision {
             return Err(io::Error::other(STALE));
         }
-        let next = limit::edit(&self.active, kib)?;
+        let next = edit(&self.active)?;
         if next == self.active {
             return Ok(());
         }

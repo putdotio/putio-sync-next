@@ -709,6 +709,7 @@ impl Owner {
             | Command::Problems { account }
             | Command::Browse { account, .. }
             | Command::Pause { account, .. }
+            | Command::SetFolderLimit { account, .. }
             | Command::Retry { account, .. }
             | Command::RestoreDeleted { account, .. }
             | Command::RestoreFile { account, .. }
@@ -719,6 +720,7 @@ impl Owner {
             Command::Snapshot
             | Command::Problems { .. }
             | Command::SetLimit { .. }
+            | Command::SetFolderLimit { .. }
             | Command::Stop
             | Command::End
             | Command::Start
@@ -800,7 +802,10 @@ impl Owner {
             );
             self.fresh = applies.then(|| (roots, Instant::now()));
         }
-        let status = matches!(command, Command::Snapshot | Command::Stop | Command::Start);
+        let status = matches!(
+            command,
+            Command::Snapshot | Command::Stop | Command::Start | Command::SetFolderLimit { .. }
+        );
         let known = match status {
             true => self.known(profile)?,
             false => self.listing.catalog().map(Cow::Borrowed),

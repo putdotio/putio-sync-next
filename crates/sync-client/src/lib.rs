@@ -31,6 +31,19 @@ pub use unix::{
     launch_pin, process, received, request, respond,
 };
 
+#[test]
+fn clearing_a_folder_limit_requires_explicit_null() {
+    let mut request = serde_json::json!({
+        "SetFolderLimit": {"account":7, "revision":2, "name":"Films"}
+    });
+    assert!(serde_json::from_value::<Command>(request.clone()).is_err());
+    request["SetFolderLimit"]["kib"] = serde_json::Value::Null;
+    assert!(matches!(
+        serde_json::from_value(request),
+        Ok(Command::SetFolderLimit { kib: None, .. })
+    ));
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Command {
     Snapshot,
@@ -71,6 +84,15 @@ pub enum Command {
     SetLimit {
         revision: u64,
         kib: u32,
+    },
+    /// None removes only this folder's override.
+    SetFolderLimit {
+        account: u64,
+        revision: u64,
+        name: String,
+        // Only explicit null resets the cap. Reject incomplete requests.
+        #[serde(deserialize_with = "Option::deserialize")]
+        kib: Option<u32>,
     },
     Folders,
     Plan {

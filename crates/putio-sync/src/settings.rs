@@ -11,6 +11,16 @@ pub fn parse(args: &[String]) -> Option<Command> {
     }
 }
 
+pub fn folder_limit(shared: u32, folder: Option<u32>) -> String {
+    match folder {
+        Some(kib) => format!(
+            "Folder limit: {kib} KiB/s | Effective: {} KiB/s",
+            shared.min(kib)
+        ),
+        None => format!("Inherited: {shared} KiB/s"),
+    }
+}
+
 pub fn summary(snapshot: &Snapshot) -> String {
     format!(
         "Revision {} | Download limit: {} KiB/s",

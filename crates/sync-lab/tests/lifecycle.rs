@@ -2108,6 +2108,41 @@ fn a_login_without_its_service_ends_with_a_plain_text() -> io::Result<()> {
 }
 
 #[test]
+fn the_tui_sets_and_clears_one_folder_limit() -> io::Result<()> {
+    let mut library = Library::new(292);
+    let films = library.folder(0, "Films");
+    let sync = installed(library)?;
+    let lab = &sync.lab;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("Films", &lab.local("films")?, films)?;
+    let profile = lab.profile().to_string_lossy().into_owned();
+    let (client, mut terminal, screen) = in_terminal(&sync, &["--profile", &profile, "tui"])?;
+    shows(&screen, "Inherited:")?;
+    for (value, expected, label) in [
+        ("64", Some(64), "Effective: 64 KiB/s"),
+        ("inherit", None, "Inherited:"),
+    ] {
+        let revision = daemon.call(Command::Snapshot)?.revision;
+        screen.lock().expect("screen").clear();
+        writeln!(terminal, "folders limit {ACCOUNT} {revision} Films {value}")?;
+        wait(label, || {
+            let text = screen.lock().expect("screen");
+            assert!(!text.contains("Wrong arguments"), "{text}");
+            Ok(text.contains(label) && text.contains(&format!("Revision {} |", revision + 1)))
+        })?;
+        let snapshot = daemon.call(Command::Snapshot)?;
+        assert_eq!(snapshot.revision, revision + 1);
+        assert_eq!(
+            snapshot.folders.unwrap().pairs[0].download_limit_kib,
+            expected
+        );
+    }
+    terminal.write_all(b"q\n")?;
+    assert_eq!(answer(client)?.code, Some(0));
+    Ok(())
+}
+
+#[test]
 fn the_tui_shows_a_stop_and_comes_back() -> io::Result<()> {
     let sync = installed(Library::new(20))?;
     let (client, mut terminal, screen) = in_terminal(&sync, &["tui"])?;

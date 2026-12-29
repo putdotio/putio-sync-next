@@ -95,6 +95,56 @@ impl Disk {
 }
 
 #[test]
+fn folder_limits_keep_bindings_and_reject_stale_or_invalid_edits() -> io::Result<()> {
+    let disk = Disk::new()?;
+    let catalog = catalog(7)?;
+    let mut p = disk.configured(&catalog)?;
+    p.pause(&catalog, 2, "films", true)?;
+    let path = disk.root.join("config.toml");
+    let marker = fs::read(disk.films.join(MARKER))?;
+    let unexpected = |_| -> io::Result<()> { panic!("unexpected save") };
+    for (account, revision, name, kib) in [
+        (7, 2, "films", None),
+        (8, 3, "films", Some(1)),
+        (7, 3, "films.mode", None),
+        (7, 3, "films", Some(0)),
+        (7, 3, "films", Some(1_048_577)),
+    ] {
+        assert!(
+            p.set_folder_limit(account, revision, name, kib, unexpected)
+                .is_err()
+        );
+    }
+    p.set_folder_limit(7, 3, "films", None, unexpected)?;
+    assert_eq!(fs::read_to_string(&path)?, disk.config());
+    assert_eq!(p.current()?, (3, 100));
+
+    let mut phases = Vec::new();
+    p.set_folder_limit(7, 3, "films", Some(25), |phase| {
+        phases.push(phase);
+        Ok(())
+    })?;
+    use SavePhase::{Checked, Exchanged, Staged};
+    assert_eq!(phases, [Staged, Checked, Exchanged]);
+    drop(p);
+    let mut p = disk.open()?;
+    let (_, states) = p.folders(&catalog)?;
+    assert!(states[0].paused);
+    assert_eq!(states[0].pair.download_limit_kib, Some(25));
+    assert_eq!(states[1].pair.download_limit_kib, Some(42));
+    assert_eq!(fs::read(disk.films.join(MARKER))?, marker);
+    p.set_folder_limit(7, 4, "films", None, |_| Ok(()))?;
+    assert_eq!(fs::read_to_string(&path)?, disk.config());
+
+    let manual = disk.config().replace("kib = 42", "kib = 43");
+    fs::write(&path, &manual)?;
+    let stale = p.set_folder_limit(7, 5, "music", Some(99), unexpected);
+    assert_eq!(stale.unwrap_err().to_string(), sync_core::limit::STALE);
+    assert_eq!(fs::read_to_string(path)?, manual);
+    Ok(())
+}
+
+#[test]
 fn a_last_known_path_can_be_shown_but_cannot_authorize_a_resume() -> io::Result<()> {
     let disk = Disk::new()?;
     let full = catalog(7)?;
