@@ -277,6 +277,7 @@ pub(super) fn view(
     }
     Ok(Folders {
         account: catalog.account(),
+        activity: Vec::new(),
         choices,
         next,
         exclude: settings.exclude,

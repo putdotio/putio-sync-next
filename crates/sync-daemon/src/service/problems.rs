@@ -587,6 +587,11 @@ impl Downloads {
         let held = problems.iter().any(|problem| problem.pair.is_none());
         if let Some(folders) = &mut snapshot.folders {
             let loaded = self.current == Some((folders.account, snapshot.revision));
+            folders.activity = if loaded && !stopped && snapshot.account == Some(folders.account) {
+                self.activity(profile, folders)
+            } else {
+                Vec::new()
+            };
             for shown in &mut folders.pairs {
                 let named = |problem: &&Problem| problem.pair.as_ref() == Some(&shown.name);
                 let named = problems.iter().filter(named).count();

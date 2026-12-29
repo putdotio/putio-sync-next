@@ -110,6 +110,7 @@ fn kept(shown: &Snapshot, mut current: Snapshot) -> Option<Snapshot> {
             folders.preview = None;
             folders.plan = None;
             folders.choices.clear();
+            folders.activity.clear();
             folders.next = None;
             for pair in &mut folders.pairs {
                 pair.downloads = None;
@@ -737,6 +738,14 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
+            activity: vec![sync_client::ActivityFile {
+                pair: "films".into(),
+                path: "movie.mkv".into(),
+                state: sync_client::ActivityState::Downloading {
+                    received,
+                    total: 10_485_760,
+                },
+            }],
             account: 7,
             choices: Vec::new(),
             next: None,
@@ -832,6 +841,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
             notice: None,
             problems: 0,
             folders: Some(sync_client::Folders {
+                activity: Vec::new(),
                 account: 7,
                 choices: Vec::new(),
                 next: None,
@@ -942,6 +952,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
         notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
+            activity: Vec::new(),
             account: 7,
             choices: vec![(5, name.clone().into())],
             next: None,
