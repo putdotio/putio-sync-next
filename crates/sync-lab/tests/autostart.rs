@@ -151,6 +151,77 @@ fn a_failed_reload_keeps_the_existing_login_choice() -> io::Result<()> {
 }
 
 #[test]
+fn a_profile_swap_after_enable_restores_the_stopped_service_mask() -> io::Result<()> {
+    let sync = installed(368)?;
+    let parked = allowed_profile(&sync)?;
+    let args = ["autostart", "on"];
+    let on = command(&sync, &working(&sync, ""), &args)?;
+    assert_eq!(with_umask(on, 0o077)?.code, Some(0));
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let cases = format!(
+        " daemon-reload) sed -n 's/^UMask=//p' '{}' >> \"$HOME/masks\";;
+          enable) mv '{}' '{}' && mv '{}' '{}';;",
+        unit(&sync).display(),
+        profile.display(),
+        moved.display(),
+        parked.display(),
+        profile.display()
+    );
+    let failed = with_umask(command(&sync, &cases, &args)?, 0o022)?;
+    assert!(moved.is_dir(), "{failed:?}");
+    assert_eq!(failed.code, Some(1), "{failed:?}");
+    assert!(fs::read_to_string(unit(&sync))?.contains("\nUMask=0077\n"));
+    assert_eq!(
+        fs::read_to_string(sync.home.path().join("masks"))?,
+        "0077\n0022\n0077\n"
+    );
+    assert_eq!(state(&sync, &cases)?, ON);
+    Ok(())
+}
+
+#[test]
+fn a_failed_reload_cannot_delete_a_later_registration() -> io::Result<()> {
+    let sync = installed(369)?;
+    let file = unit(&sync);
+    let cases = format!(
+        " daemon-reload) echo later > '{0}.later' && mv '{0}.later' '{0}'; exit 1;;",
+        file.display()
+    );
+    let failed = with_systemd(&sync, &cases, &["autostart", "on"])?;
+    assert_eq!(failed.code, Some(1), "{failed:?}");
+    assert_eq!(fs::read(file)?, b"later\n");
+    Ok(())
+}
+
+#[test]
+fn changing_a_stopped_mask_never_overwrites_a_later_registration() -> io::Result<()> {
+    for step in ["protected", "relaxed", "enable"] {
+        let sync = installed(370)?;
+        let args = ["autostart", "on"];
+        let on = command(&sync, &working(&sync, ""), &args)?;
+        assert_eq!(with_umask(on, 0o077)?.code, Some(0));
+        let file = unit(&sync);
+        let cases = format!(
+            " daemon-reload|enable)
+              step=enable
+              if [ \"$2\" = daemon-reload ]; then
+                step=protected
+                grep -q '^UMask=0022$' '{0}' && step=relaxed
+              fi
+              [ \"$step\" = {step} ] || exit 0
+              echo later > '{0}.later' && mv '{0}.later' '{0}'
+              [ \"$step\" = protected ];;",
+            file.display()
+        );
+        let failed = with_umask(command(&sync, &cases, &args)?, 0o022)?;
+        assert_eq!(failed.code, Some(1), "{step}: {failed:?}");
+        assert_eq!(fs::read(&file)?, b"later\n", "{step}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_failed_registration_cannot_relax_a_stopped_service() -> io::Result<()> {
     for failure in ["reload", "second", "enable"] {
         let (sync, film) = signed_in(367, 10)?;

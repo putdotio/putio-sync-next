@@ -150,6 +150,19 @@ pub(crate) struct Registration {
     new: bool,
     #[cfg(target_os = "linux")]
     enabled: bool,
+    #[cfg(target_os = "linux")]
+    restore: Option<Permissions>,
+}
+
+impl Registration {
+    fn current(&self, path: &Path) -> io::Result<bool> {
+        let saved = self.file.metadata()?;
+        let named = match path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        Ok((saved.dev(), saved.ino()) == (named.dev(), named.ino()))
+    }
 }
 
 /// A tool of the system, out of reach of a Ctrl-C in the terminal of the client.
@@ -304,32 +317,42 @@ impl Autostart {
             } else {
                 permissions
             };
-            let failed =
-                "Sync could not reload its service. Try again with \"putio-sync autostart on\".";
-            let mut file = save(protected)?;
-            if !manager::reload() {
+            let failed = Failure::Failed(
+                "Sync could not reload its service. Try again with \"putio-sync autostart on\"."
+                    .into(),
+            );
+            let mut registration = Registration {
+                file: save(protected)?,
+                new,
+                enabled,
+                restore: None,
+            };
+            let current = |registration: &Registration| {
+                registration
+                    .current(&self.file)
+                    .map_err(|e| self.write_error(e))
+            };
+            let loaded = manager::reload();
+            if !current(&registration)? {
+                return Err(failed);
+            }
+            if !loaded {
                 if new {
                     fs::remove_file(&self.file).map_err(|e| self.write_error(e))?;
                 }
-                return Err(Failure::Failed(failed.into()));
+                return Err(failed);
             }
             // Only an explicit registration while stopped can relax an existing unit.
-            let relaxing = protected.mask != permissions.mask;
-            if relaxing {
-                file = save(permissions)?;
+            if protected.mask != permissions.mask {
+                registration.file = save(permissions)?;
+                registration.restore = Some(protected);
                 if !manager::reload() {
-                    save(protected)?;
-                    return Err(Failure::Failed(failed.into()));
+                    self.restore_permissions(&registration)?;
+                    return Err(failed);
                 }
-            }
-            let registration = Registration { file, new, enabled };
-            if stopped {
-                let enabled = manager::register(self);
-                if relaxing && enabled.is_err() {
-                    save(protected)?;
-                    manager::reload();
+                if !current(&registration)? {
+                    return Err(failed);
                 }
-                return enabled.map(|()| registration);
             }
             registration
         };
@@ -342,28 +365,43 @@ impl Autostart {
         Ok(registration)
     }
 
+    #[cfg(target_os = "linux")]
+    fn restore_permissions(&self, registration: &Registration) -> Result<(), Failure> {
+        if let Some(protected) = registration.restore
+            && registration
+                .current(&self.file)
+                .map_err(|e| self.write_error(e))?
+        {
+            self.save(protected, false)
+                .map_err(|e| self.write_error(e))?;
+            manager::reload();
+        }
+        Ok(())
+    }
+
     /// Undo only this installation. Never unload a launchd job: it may own a running daemon.
     pub(crate) fn rollback(&self, registration: &Registration, failure: Failure) -> Failure {
         let undo = || -> io::Result<()> {
-            let saved = registration.file.metadata()?;
-            let current = || -> io::Result<bool> {
-                let named = self.file.symlink_metadata()?;
-                Ok((saved.dev(), saved.ino()) == (named.dev(), named.ino()))
-            };
             #[cfg(target_os = "linux")]
-            if !registration.enabled && current()? {
+            if !registration.enabled && registration.current(&self.file)? {
                 manager::unregister(self);
             }
-            if registration.new && current()? {
+            if registration.new && registration.current(&self.file)? {
                 fs::remove_file(&self.file)?;
                 manager::reload();
             }
             Ok(())
         };
-        match undo() {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => self.remove_error(error),
-            _ => failure,
+        if let Err(error) = undo()
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return self.remove_error(error);
         }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.restore_permissions(registration) {
+            return error;
+        }
+        failure
     }
 
     /// Whether the system runs the daemon of this service now.
