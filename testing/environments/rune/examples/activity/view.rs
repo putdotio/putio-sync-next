@@ -250,6 +250,9 @@ fn file_row(t: &Palette, file: &ActivityFile) -> El {
 
 pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
     let t = Palette::new(!rune::is_headless() && cx.system_dark());
+    if s.activity == Activity::SignedOut {
+        return setup::sign_in(s, &t);
+    }
     if matches!(s.activity, Activity::Empty { .. }) {
         return setup::view(s, &t);
     }

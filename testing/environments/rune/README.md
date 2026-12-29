@@ -7,11 +7,16 @@ The status window shows fixed data. It never contacts the daemon or starts a tra
 ## Follow a running Sync service
 
 On Linux or macOS, the separate `activity` example connects to an existing service.
-Use a disposable profile signed in through the CLI. From this directory, run:
+Use a disposable profile with the service already running. From this directory, run:
 
 ```sh
 SYNC_ACTIVITY_PROFILE=/absolute/path/to/test-profile cargo run --frozen --example activity
 ```
+
+If signed out, choose **Sign In…** to request a device code. **Open put.io/link**
+opens the browser. Enter the code there. **Cancel** or Escape stops future checks;
+an approval already being processed may still complete. Request a new code if
+the old one expires. The service handles credentials.
 
 With no folder pairs, choose a put.io folder by clicking its name. **Open** lists
 its subfolders. Choose an existing local folder with the system picker. **Continue**
@@ -35,7 +40,9 @@ SYNC_LAB_ACTIVITY="$PWD/testing/environments/rune/target/debug/examples/activity
   xvfb-run -a cargo test --frozen -p sync-lab --test desktop_activity -- --ignored --test-threads=1
 ```
 
-The tests check rendered snapshots and drive the open window by keyboard. The
+The tests check rendered snapshots and drive the open window by keyboard and mouse.
+Sign-in tests use the lab vault and intercept browser launches. They check
+cancellation, expiry and approval of a replacement code. The
 first-run test sets `SYNC_ACTIVITY_DESTINATION` to preselect an empty directory
 instead of opening the system picker. It checks that a changed listing invalidates
 confirmation. The Activity test pauses and resumes from both clients. Both tests

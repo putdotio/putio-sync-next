@@ -140,6 +140,44 @@ fn checked_link(lab: &Lab) -> bool {
 
 #[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn escape_waits_for_an_outstanding_approval_before_reporting_the_account() -> io::Result<()> {
+    for approved in [false, true] {
+        let lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), Library::new(364))?;
+        let daemon = lab.daemon()?;
+        let window = Window::sign_in(&lab)?;
+        let code = window.request_link(&lab)?;
+        if approved {
+            lab.cloud.approve(&code)?;
+        }
+        // Delay just the response to Check, so Escape arrives after submission.
+        lab.cloud.set_link(sync_lab::Link {
+            delay: Duration::from_secs(2),
+            pace: Duration::ZERO,
+        });
+        wait("device check in progress", || Ok(checked_link(&lab)))?;
+        lab.cloud.set_link(sync_lab::Link {
+            delay: Duration::ZERO,
+            pace: Duration::ZERO,
+        });
+        window.keys(&["Escape", "Escape"])?;
+        window.title("Checking approval")?;
+        window.title(if approved {
+            "Choose folders"
+        } else {
+            "Sign in"
+        })?;
+        assert_eq!(
+            daemon.call(Command::Snapshot)?.account,
+            approved.then_some(ACCOUNT)
+        );
+        assert!(!checked_link(&lab));
+        window.quit()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn escape_stops_an_active_device_link_even_if_approved_later() -> io::Result<()> {
     let lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), Library::new(364))?;
     let daemon = lab.daemon()?;

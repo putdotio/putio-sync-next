@@ -1,4 +1,5 @@
 use super::super::onboarding::Page;
+use super::super::signin::SignIn;
 use super::{Activity, FOLDER, Palette, VIDEO, Window, button, bytes, label};
 use rune::{Color, El, FileDialogOptions, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use sync_client::{Addition, Skipped};
@@ -47,6 +48,89 @@ fn line(t: &Palette, title: &str, detail: &str, video: bool) -> El {
                 .child(label(title, 13.0, 590.0, t.foreground).h(18.0))
                 .child(label(detail, 12.0, 400.0, t.secondary).elide_head().h(18.0)),
         )
+}
+
+// The 256-point mark from Paper's first-run artboard.
+const MARK: rune::Icon = rune::Icon {
+    name: "putio",
+    view: 256.0,
+    body: r##"<rect width="256" height="256" rx="56" fill="#323232"/>
+    <path fill-rule="evenodd" d="M59 94.25H62.76V79.25H66.519V71.75H70.279V68H74.039V64.25H77.799V56.75H85.318V53H89.078V49.25H96.597V45.5H104.117V41.75L145.474 41.75V45.5H152.993V49.25H160.513V53H168.032V56.75H171.792V60.5H175.552V64.25H179.311V71.75H183.071V79.25H186.831V86.75H190.591V124.25H186.831V135.5H183.071V143H179.311V146.75H175.552V150.5H171.792V154.25H168.032V158H164.273V161.75H156.753V165.5H149.234V169.25H134.195V173H96.597V176.75H92.838V195.5H89.078V199.25H85.318V203H66.519V199.25H62.76V195.5H59L59 94.25ZM100.356 94.25V86.75H104.116V83H111.635V79.25H119.155V75.5H130.434V79.25H141.713V83H145.473V86.75H149.233V94.25H152.993V116.75H149.233V120.5H145.473V124.25H141.713V128H137.954V131.75H111.635V128H107.876V124.25H104.116V120.5H100.356V113H96.596V94.25H100.356Z" fill="#FFFFFF"/>
+    <path d="M115.396 90.5H107.877V98H104.117V109.25H107.877V116.75H111.637V109.25H115.396V101.75H119.156V98H126.675V94.25H134.195V90.5H137.955V86.75H126.675V83H122.916V86.75H115.396V90.5Z" fill="#FDCE45"/>
+    <path d="M201.871 94.25H198.111V128H194.352V139.25H190.592V146.75H186.832V150.5H183.072V154.25H179.313V158H175.553V161.75H171.793V165.5H168.033V169.25H160.514V173H152.994V176.75H137.956V180.5H100.358L100.358 199.25H96.598V203H92.839V206.75H89.079V210.5H77.8V214.25H81.559V218H100.358V214.25H104.118V210.5H107.878V191.75H111.637V188H149.235V184.25H164.274V180.5H171.793V176.75H179.313V173H183.072V169.25H186.832V165.5H190.592V161.75H194.352V158H198.111V150.5H201.871V139.25H205.631V101.75H201.871V94.25Z" fill="#FDCE45"/>"##,
+};
+
+pub(super) fn sign_in(s: &Window, t: &Palette) -> El {
+    let mut left = el();
+    let mut right = el();
+    let cancel = || action(t, "cancel", "Cancel", false, |w, tx| w.cancel_link(tx));
+    let (title, first, second) = match &s.sign_in {
+        SignIn::FinishingCheck => (
+            "Checking approval…",
+            "An approval already in progress may still sign you in.",
+            "Sync won’t check again.",
+        ),
+        SignIn::Requesting => {
+            left = cancel();
+            ("Getting a link code…", "Waiting for put.io.", "")
+        }
+        SignIn::Linking { link, .. } => {
+            left = cancel();
+            right = action(t, "link", "Open put.io/link", true, |_, tx| {
+                let _ = tx.open_url("https://put.io/link");
+            });
+            (
+                link.code.as_str(),
+                "Enter this code at put.io/link in your browser.",
+                "Keep this window open while you sign in.",
+            )
+        }
+        page => {
+            if !s.pending {
+                right = action(t, "login", "Sign In…", true, |w, _| w.start_link());
+            }
+            match page {
+                SignIn::RetryLater => (
+                    "Try again shortly",
+                    "Wait a couple of seconds before requesting a new code.",
+                    "",
+                ),
+                SignIn::Expired => ("Link expired", "Sign in again to get a new code.", ""),
+                SignIn::Failed => (
+                    "Couldn’t sign in",
+                    "Check your connection and unlock your credential store,",
+                    "then try signing in again.",
+                ),
+                _ => (
+                    "Welcome to put.io sync",
+                    "Keep a local copy of your files. Sign in through your browser,",
+                    "then choose what to download.",
+                ),
+            }
+        }
+    };
+    let body = col()
+        .center()
+        .grow(1.0)
+        .gap(10.0)
+        .child(icon(&MARK, 76.0))
+        .child(el().h(0.0))
+        .child(
+            label(title, 24.0, 700.0, t.foreground)
+                .h(30.0)
+                .role("status"),
+        )
+        .child(
+            col()
+                .center()
+                .child(label(first, 13.0, 400.0, t.secondary).h(18.0))
+                .child(label(second, 13.0, 400.0, t.secondary).h(18.0)),
+        );
+    col()
+        .fill(t.chrome)
+        .child(el().window_drag().h(42.0))
+        .child(body)
+        .child(navigation(t, 0, left, right))
 }
 
 fn choices(t: &Palette, s: &Window) -> El {
@@ -307,14 +391,6 @@ pub(super) fn view(s: &Window, t: &Palette) -> El {
             (confirm(t, add), 3)
         }
     };
-    let mut dots = row().gap(6.0);
-    for i in 0..4 {
-        dots = dots.child(el().w(6.0).h(6.0).radius(3.0).fill(if i == step {
-            Color::srgb(0x007aff)
-        } else {
-            t.edge
-        }));
-    }
     let mut body = col()
         .grow(1.0)
         .px(48.0)
@@ -342,18 +418,30 @@ pub(super) fn view(s: &Window, t: &Palette) -> El {
             t.secondary,
         ))
     } else {
-        row()
-            .key("navigation")
-            .center_y()
-            .h(58.0)
-            .px(22.0)
-            .child(row().grow(1.0).w(0.0).child(left))
-            .child(dots)
-            .child(row().grow(1.0).w(0.0).child(el().grow(1.0)).child(right))
+        navigation(t, step, left, right)
     };
     col()
         .fill(t.chrome)
         .child(el().window_drag().h(42.0))
         .child(body.child(el().grow(1.0)))
         .child(footer)
+}
+
+fn navigation(t: &Palette, step: usize, left: El, right: El) -> El {
+    let mut dots = row().gap(6.0);
+    for i in 0..4 {
+        dots = dots.child(el().w(6.0).h(6.0).radius(3.0).fill(if i == step {
+            Color::srgb(0x007aff)
+        } else {
+            t.edge
+        }));
+    }
+    row()
+        .key("navigation")
+        .center_y()
+        .h(58.0)
+        .px(22.0)
+        .child(row().grow(1.0).w(0.0).child(left))
+        .child(dots)
+        .child(row().grow(1.0).w(0.0).child(el().grow(1.0)).child(right))
 }
