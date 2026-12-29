@@ -1,6 +1,8 @@
 use super::{Activity, Window, bytes, can_toggle, status};
 use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use sync_client::{ActivityFile, ActivityState, Command, Pair, State};
+#[path = "setup.rs"]
+mod setup;
 
 // Paper: macOS / Daily use / Activity. Window controls belong to the host.
 const FOLDER: Icon = Icon {
@@ -248,6 +250,9 @@ fn file_row(t: &Palette, file: &ActivityFile) -> El {
 
 pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
     let t = Palette::new(!rune::is_headless() && cx.system_dark());
+    if matches!(s.activity, Activity::Empty { .. }) {
+        return setup::view(s, &t);
+    }
     let root = col()
         .fill(t.chrome)
         .child(row().h(46.0).center().window_drag().child(label(

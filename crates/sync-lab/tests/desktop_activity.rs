@@ -223,7 +223,10 @@ fn desktop_starts_the_first_download_only_after_confirmation() -> io::Result<()>
         assert_eq!(status()?["folders"], serde_json::json!([]));
         assert!(fs::read_dir(&local)?.next().is_none());
         for request in lab.cloud.take_requests() {
-            assert!(!request.contains("/download"), "download before confirmation");
+            assert!(
+                !request.contains("/download"),
+                "download before confirmation"
+            );
         }
         Ok(())
     };
@@ -239,9 +242,23 @@ fn desktop_starts_the_first_download_only_after_confirmation() -> io::Result<()>
     window.keys(&["Tab", "Return"])?;
     window.title("Choose folders")?;
     unpaired()?;
-    window.keys(&["ctrl+Return"])?;
+    let click = || {
+        window.xdotool(&[
+            "mousemove",
+            "--window",
+            &window.id,
+            "499",
+            "357",
+            "click",
+            "1",
+        ])
+    };
+    click()?;
     window.title("Confirm folders")?;
     unpaired()?;
+    // Continue and Start Downloads overlap. Force a second click after the
+    // preview arrives, while it could still be part of the first gesture.
+    click()?;
     // Repeating Continue must never act as Start Downloads.
     window.keys(&["ctrl+Return"])?;
     let repeat = Instant::now();
@@ -250,6 +267,17 @@ fn desktop_starts_the_first_download_only_after_confirmation() -> io::Result<()>
         unpaired()?;
         Ok(repeat.elapsed() >= Duration::from_millis(500))
     })?;
+    // The listing changes after the user reads the size. The old token must fail.
+    let extra = lab
+        .cloud
+        .library(|library| library.file(remote, "extra.srt", 512));
+    window.keys(&["Tab", "Tab", "Return"])?;
+    window.title("Choose folders")?;
+    unpaired()?;
+    lab.cloud.library(|library| library.remove(extra))?;
+    window.keys(&["ctrl+Return"])?;
+    window.title("Confirm folders")?;
+    unpaired()?;
     window.keys(&["Tab", "Tab", "Return"])?;
     window.title("Downloading")?;
     wait("held media request", || {
@@ -279,5 +307,43 @@ fn desktop_starts_the_first_download_only_after_confirmation() -> io::Result<()>
         Ok(folders.pairs[0].state == Some(State::UpToDate))
     })?;
     assert!(fs::read(local.join("dive.mkv"))? == expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn another_client_can_finish_setup_while_desktop_reviews_the_root() -> io::Result<()> {
+    let mut library = Library::new(365);
+    library.file(0, "at-root.mkv", 32_768);
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let desktop = lab.local("desktop")?;
+    let other = lab.local("other")?;
+    lab.cloud.hold();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let window = Window::open(&lab, Some(&desktop))?;
+    window.title("Choose folders")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose on put.io")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose folders")?;
+    window.keys(&["ctrl+Return"])?;
+    window.title("Confirm folders")?;
+    assert!(
+        daemon
+            .call(Command::Snapshot)?
+            .folders
+            .unwrap()
+            .pairs
+            .is_empty()
+    );
+    daemon.pair("root", &other, 0)?;
+    window.title("Downloading")?;
+    window.quit()?;
+    lab.cloud.release();
+    wait("the other destination receives the file", || {
+        Ok(other.join("at-root.mkv").exists())
+    })?;
+    assert!(fs::read_dir(desktop)?.next().is_none());
     Ok(())
 }
