@@ -681,8 +681,13 @@ fi
         let window = Window::launch(command, home)?;
         window.title("Up to date")?;
         assert!(!calls.try_exists()?);
+        let started = Instant::now();
         window.keys(&["Tab", "Tab", "Tab", "Tab", "Tab", "Return"])?;
         wait("file manager request", || done.try_exists())?;
+        if response == "stall" {
+            // The helper has six seconds, plus one here for input and scheduling.
+            assert!(started.elapsed() < Duration::from_secs(7));
+        }
         let mut args = vec![
             "gdbus",
             "call",
