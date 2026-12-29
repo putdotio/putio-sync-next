@@ -179,6 +179,17 @@ pub enum Next {
     Download(u64),
 }
 
+enum Destination {
+    Ready,
+    Held,
+    Missing {
+        dir: File,
+        directory: Directory,
+        folder: Subfolder,
+        missing: PathBuf,
+    },
+}
+
 impl Operation {
     pub(super) fn root(&self) -> (Directory, &[u8]) {
         let mut directory = self.directory.clone();
@@ -929,14 +940,92 @@ impl Profile {
         Ok(Some(request))
     }
 
-    /// Create the folder of a new download. A missing folder that held downloads before was removed
-    /// by the user and stays removed, unless the user wants this file back.
-    pub(super) fn open_destination(
+    /// Cancel a fresh download from the current survey without ever making it resumable.
+    pub fn cancel_queued_download(
+        &mut self,
+        source: &Source,
+        pair: &str,
+        id: u64,
+    ) -> io::Result<()> {
+        self.running()?;
+        let request = nonce()?;
+        let op = match self
+            .download_destination(source, pair, id)
+            .map_err(unattended)?
+        {
+            Destination::Held => return Err(unattended(stale())),
+            Destination::Ready => {
+                let (mut op, _) = self
+                    .planned_download(source, pair, id, &request, Download::Rescan)
+                    .map_err(unattended)?;
+                (op.lost, op.retry) = (0, None);
+                op.outcome = Outcome::Cancelled;
+                op
+            }
+            Destination::Missing {
+                directory,
+                folder,
+                missing,
+                ..
+            } => {
+                let catalog = &source.catalog;
+                let settings = self.available_settings(catalog, pair)?;
+                let history =
+                    self.history(catalog, &directory, &folder.root_identity, Some(id), true)?;
+                let directory = Directory {
+                    parent: catalog.place(id).ok_or_else(stale)?.0,
+                    ..directory
+                };
+                let (mapping, remote) =
+                    settings.missing_download(catalog, &directory, id, self.revision, &history)?;
+                let op = Operation {
+                    id: request,
+                    directory,
+                    // An empty component cannot equal a serialized directory identity.
+                    identity: folder.key_of(Vec::new())?,
+                    download: Some(Download::Rescan),
+                    staging: None,
+                    streamed: false,
+                    unpublished: None,
+                    replaced_at: None,
+                    lost: 0,
+                    overtaken: false,
+                    revision: self.revision,
+                    baseline: 0,
+                    local: super::generation(&[], &mapping.local, &Change::Create)?,
+                    remote,
+                    mapping,
+                    content: catalog.version(id).ok_or_else(stale)?,
+                    change: Change::Create,
+                    outcome: Outcome::Cancelled,
+                    upload: None,
+                    retry: None,
+                    subfolder: Some(folder.clone()),
+                };
+                self.check_download_overlap(&op)?;
+                let (root, dir) =
+                    self.bindings
+                        .open(&self.root, &settings, catalog.account(), pair)?;
+                if root.key()? != folder.root_identity
+                    || first_missing(&dir, &folder.path)? != Some(missing)
+                {
+                    return Err(unattended(stale()));
+                }
+                op
+            }
+        };
+        let key = (op.pair_key()?, id);
+        self.journal.insert(&op)?;
+        self.running.forget_attempts(&key);
+        Ok(())
+    }
+
+    fn download_destination(
         &self,
         source: &Source,
         pair: &str,
         id: u64,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Destination> {
         let account = source.catalog.account();
         self.journal.check_pair(account, pair)?;
         let settings = Self::saved_settings(&self.active, account)?;
@@ -954,7 +1043,7 @@ impl Profile {
                 .check_parent(&crate::folders::directory_key(&handle)?)?;
         }
         let Some(missing) = missing else {
-            return Ok(true);
+            return Ok(Destination::Ready);
         };
         let directory = Directory {
             account,
@@ -964,14 +1053,45 @@ impl Profile {
         };
         let key = scope(&directory, &root.key()?)?;
         if !self.journal.is_restoring(&key, id) && self.journal.held(&key, &missing) {
-            return Ok(false);
+            return Ok(Destination::Held);
         }
-        let above: BTreeMap<_, _> = source.catalog.folders_above(remote, id).collect();
-        let above: BTreeMap<_, _> = above.into_iter().map(|(id, path)| (path, id)).collect();
-        create_folders(&dir, folder, |path, new| {
-            let subfolder = Subfolder {
+        Ok(Destination::Missing {
+            dir,
+            directory,
+            folder: Subfolder {
                 root: remote,
                 root_identity: root.key()?,
+                path: folder.to_owned(),
+            },
+            missing,
+        })
+    }
+
+    /// Create the folder of a new download. A missing folder that held downloads before was removed
+    /// by the user and stays removed, unless the user wants this file back.
+    pub(super) fn open_destination(
+        &self,
+        source: &Source,
+        pair: &str,
+        id: u64,
+    ) -> io::Result<bool> {
+        let (dir, directory, folder) = match self.download_destination(source, pair, id)? {
+            Destination::Ready => return Ok(true),
+            Destination::Held => return Ok(false),
+            Destination::Missing {
+                dir,
+                directory,
+                folder,
+                ..
+            } => (dir, directory, folder),
+        };
+        let remote = folder.root;
+        let above: BTreeMap<_, _> = source.catalog.folders_above(remote, id).collect();
+        let above: BTreeMap<_, _> = above.into_iter().map(|(id, path)| (path, id)).collect();
+        create_folders(&dir, &folder.path, |path, new| {
+            let subfolder = Subfolder {
+                root: remote,
+                root_identity: folder.root_identity.clone(),
                 path: path.to_owned(),
             };
             let directory = Directory {
