@@ -55,8 +55,11 @@ Sign-in tests use the lab vault and intercept browser launches. They check
 cancellation, expiry and approval of a replacement code. The
 first-run test sets `SYNC_ACTIVITY_DESTINATION` to preselect an empty directory
 instead of opening the system picker. It checks that a changed listing invalidates
-confirmation. The Activity test pauses and resumes from both clients. Both tests
-quit Activity and check the completed file.
+confirmation. Activity tests pause and resume from both clients. One moves the
+original folder aside and puts an empty folder at the same path. Sync leaves
+the replacement alone and stays paused when the original returns. The test
+resumes from Activity and checks the downloaded bytes. This simulates a missing
+folder on one filesystem. Physical drive removal needs a separate check.
 
 ## Try the download-only preview
 
