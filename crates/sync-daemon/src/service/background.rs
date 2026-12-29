@@ -24,6 +24,42 @@ use sync_core::profile::{
 
 pub(super) const ENDS: &str = "Sync is stopped by the user. The service ends.";
 
+// A dying process can lose its executable path before releasing owner.lock.
+// Subscribe before checking the audit token so PID reuse cannot redirect the wait.
+#[cfg(target_os = "macos")]
+fn watch_exit(peer: i32) -> io::Result<impl FnOnce() -> io::Result<()>> {
+    use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
+    let queue = kqueue()?;
+    let pid = rustix::process::Pid::from_raw(peer).ok_or(io::ErrorKind::InvalidInput)?;
+    let change = Event::new(
+        EventFilter::Proc {
+            pid,
+            flags: ProcessEvents::EXIT,
+        },
+        EventFlags::ADD | EventFlags::ONESHOT,
+        std::ptr::null_mut(),
+    );
+    // SAFETY: a process filter references no file descriptors or user data.
+    unsafe { kevent(&queue, &[change], &mut [] as &mut [Event], None)? };
+    Ok(move || {
+        let mut events = [change];
+        // SAFETY: the private queue contains only the process filter above.
+        let count = unsafe { kevent(&queue, &[], &mut events, Some(Duration::from_secs(30)))? };
+        if count == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if events[0].flags().contains(EventFlags::ERROR)
+            || !matches!(events[0].filter(), EventFilter::Proc { pid: id, flags }
+                if id == pid && flags.contains(ProcessEvents::EXIT))
+        {
+            return Err(io::Error::other(
+                "Sync could not confirm the service exited.",
+            ));
+        }
+        Ok(())
+    })
+}
+
 fn mark_expected() -> io::Result<MarkStop> {
     let fail = || io::Error::other("Sync could not verify the service owner.");
     let number = |name: &str| -> io::Result<u64> {
@@ -203,6 +239,12 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
         .map(drop),
         Some("--mark-stopped") => {
             let expected = mark_expected()?;
+            #[cfg(target_os = "macos")]
+            let wait_for_exit = watch_exit(expected.peer).map_err(|error| {
+                io::Error::other(format!(
+                    "Sync could not watch the service exit, so it was not signaled. Transfers may continue. Find Sync in Activity Monitor and quit it, then run \"putio-sync stop\" again. {error}"
+                ))
+            })?;
             verify_stop(root, expected)?;
             let mut output = io::stdout();
             output.write_all(b"ready\n")?;
@@ -212,6 +254,8 @@ pub(super) fn run(root: &Path, flag: &OsStr, network: Network) -> io::Result<()>
             if ack.trim_end() != "go" {
                 return Ok(());
             }
+            #[cfg(target_os = "macos")]
+            wait_for_exit()?;
             mark_stop(root, expected)?;
             output.write_all(b"done\n")?;
             output.flush()?;

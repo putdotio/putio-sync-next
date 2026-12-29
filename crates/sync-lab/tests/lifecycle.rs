@@ -608,37 +608,102 @@ fn ownership_verification_refuses_a_fifo_in_place_of_the_profile() -> io::Result
     sync.stop()
 }
 
+fn mark_helper(sync: &Installed, other: &Child) -> io::Result<Child> {
+    let profile = sync.profile();
+    let pid = i32::try_from(other.id()).map_err(io::Error::other)?;
+    let mut command = sync.command("sync-daemon");
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
+        let start = fields
+            .split_whitespace()
+            .nth(19)
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        command.env("SYNC_MARK_PEER_START", start.to_string());
+    }
+    #[cfg(target_os = "macos")]
+    sync_client::call_or_end(
+        &profile,
+        Command::Snapshot,
+        |_, _| false,
+        |peer| {
+            assert_eq!(peer.pid, pid);
+            command.env(
+                "SYNC_MARK_PEER_TOKEN",
+                peer.token.map(|n| n.to_string()).join(","),
+            );
+            Ok(())
+        },
+        |_, ()| unreachable!(),
+        |_, (), _| unreachable!(),
+    )?;
+    let profile_meta = fs::metadata(&profile)?;
+    let lock_meta = fs::metadata(profile.join("owner.lock"))?;
+    command
+        .arg(&profile)
+        .arg("--mark-stopped")
+        .stdin(std::process::Stdio::piped())
+        .env("SYNC_MARK_PEER_PID", pid.to_string())
+        .env("SYNC_MARK_PROFILE_DEV", profile_meta.dev().to_string())
+        .env("SYNC_MARK_PROFILE_INO", profile_meta.ino().to_string())
+        .env("SYNC_MARK_LOCK_DEV", lock_meta.dev().to_string())
+        .env("SYNC_MARK_LOCK_INO", lock_meta.ino().to_string())
+        .spawn()
+}
+
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn stop_waits_for_the_verified_owner_to_exit_after_go() -> io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    let sync = installed(Library::new(410))?;
+    sync.start()?;
+    sync.kill()?;
+    let mut other = other_version(&sync, "9999")?;
+    let mut helper = mark_helper(&sync, &other)?;
+    let stdout = helper.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    assert_eq!(line, "ready\n");
+    // Force the gap between closing owner.lock and NOTE_EXIT. Acquiring the
+    // released lock alone must not let the helper skip the exit notification.
+    fs::write(sync.profile().join("release-before-exit"), [])?;
+    assert!(call(&sync.profile(), Command::Snapshot).is_err());
+    assert!(sync.profile().join("released").try_exists()?);
+    helper.stdin.take().unwrap().write_all(b"go\n")?;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        assert!(helper.try_wait()?.is_none(), "marked Stop before exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let lock = sync.profile().join("owner.lock");
+    assert_eq!(lock.metadata()?.len(), 32);
+    other.kill()?;
+    other.wait()?;
+    wait("the helper missed the owner's exit", || {
+        Ok(helper.try_wait()?.is_some())
+    })?;
+    assert!(helper.wait()?.success());
+    line.clear();
+    reader.read_line(&mut line)?;
+    assert_eq!(line, "done\n");
+    assert_eq!(lock.metadata()?.len(), 33);
+    Ok(())
+}
+
+#[test]
 fn a_replacement_owner_is_not_marked_after_the_old_service_ends() -> io::Result<()> {
     let sync = installed(Library::new(41))?;
     sync.start()?;
     sync.kill()?;
     let profile = sync.profile();
+    #[cfg(target_os = "macos")]
+    let mut other = other_version(&sync, "9999")?;
+    #[cfg(target_os = "linux")]
     let mut other = other_version(&sync, "1")?;
-    let pid = i32::try_from(other.id()).map_err(io::Error::other)?;
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
-    let start = fields
-        .split_whitespace()
-        .nth(19)
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or(io::ErrorKind::InvalidData)?;
-    let profile_meta = fs::metadata(&profile)?;
-    let lock_meta = fs::metadata(profile.join("owner.lock"))?;
-    let profile_text = profile.to_string_lossy().into_owned();
-    let mut command = sync.command("sync-daemon");
-    command
-        .args([profile_text.as_str(), "--mark-stopped"])
-        .stdin(std::process::Stdio::piped());
-    command
-        .env("SYNC_MARK_PEER_PID", pid.to_string())
-        .env("SYNC_MARK_PEER_START", start.to_string())
-        .env("SYNC_MARK_PROFILE_DEV", profile_meta.dev().to_string())
-        .env("SYNC_MARK_PROFILE_INO", profile_meta.ino().to_string())
-        .env("SYNC_MARK_LOCK_DEV", lock_meta.dev().to_string())
-        .env("SYNC_MARK_LOCK_INO", lock_meta.ino().to_string());
-    let mut helper = command.spawn()?;
+    let mut helper = mark_helper(&sync, &other)?;
     let mut input = helper.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let stdout = helper.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let (line_tx, line_rx) = std::sync::mpsc::channel();

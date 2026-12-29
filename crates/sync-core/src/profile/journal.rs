@@ -823,17 +823,8 @@ fn peer_alive(expected: super::MarkStop) -> bool {
         && process_start(expected.peer) == expected.peer_start
 }
 
-#[cfg(target_os = "macos")]
-fn peer_alive(expected: super::MarkStop) -> bool {
-    let token = AuditToken {
-        val: expected.token,
-    };
-    // SAFETY: the audit token came from the kernel for the connected peer.
-    let pid = unsafe { audit_token_to_pid(token) };
-    pid > 1 && pid == expected.peer && token_alive(token)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+// On macOS the helper has already observed NOTE_EXIT before asking to mark.
+#[cfg(not(target_os = "linux"))]
 fn peer_alive(_: super::MarkStop) -> bool {
     false
 }

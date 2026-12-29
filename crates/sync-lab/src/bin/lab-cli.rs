@@ -127,6 +127,11 @@ fn other_version(profile: &std::path::Path, version: &str) -> std::io::Result<()
         let mut stream = stream?;
         let mut request = String::new();
         BufReader::new(&stream).read_line(&mut request)?;
+        #[cfg(target_os = "macos")]
+        if version == "9999" && profile.join("release-before-exit").try_exists()? {
+            lock.unlock()?;
+            fs::write(profile.join("released"), [])?;
+        }
         if version == "24-yield" {
             let _ = fs::remove_file(&socket);
             if let Some(marker) = std::env::var_os("SYNC_LAB_YIELD_UNLINKED") {
