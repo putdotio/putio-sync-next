@@ -2690,19 +2690,52 @@ pub(super) fn exercise_failed_cleanup(
     root: &std::path::Path,
     command: sync_client::Command,
 ) -> io::Result<()> {
-    use std::sync::mpsc;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, mpsc};
 
     let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    // Force the walk to yield before the worker exists. Other tests share the read hook.
+    static WALK: Mutex<Option<(u64, u64, mpsc::Receiver<()>)>> = Mutex::new(None);
+    let (resume, wait) = mpsc::channel();
+    if matches!(command, sync_client::Command::Stop) {
+        let dir = downloads.pairs["films"].settings.local.metadata()?;
+        *WALK.lock().unwrap() = Some((dir.dev(), dir.ino(), wait));
+        folders::before_read(|file| {
+            let mut walk = WALK.lock().unwrap();
+            if let Some((dev, ino, _)) = walk.as_ref()
+                && file
+                    .metadata()
+                    .is_ok_and(|m| (m.dev(), m.ino()) == (*dev, *ino))
+            {
+                let (_, _, wait) = walk.take().unwrap();
+                drop(walk);
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+    }
     let (started, active) = mpsc::channel();
     let (release, held) = mpsc::channel();
     downloads.before_fetch = Some(Box::new(move || {
         started.send(()).unwrap();
         let _ = held.recv_timeout(Duration::from_secs(10));
     }));
+    let deadline = Instant::now() + Duration::from_secs(5);
     assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
-    downloads.start_next(profile, 7, runtime)?;
-    active.recv_timeout(Duration::from_secs(5)).unwrap();
+    if matches!(command, sync_client::Command::Stop) {
+        assert!(downloads.pairs["films"].scan.pending());
+        resume.send(()).unwrap();
+    }
+    while downloads.pairs["films"].scan.pending() {
+        let due = downloads.pairs["films"].survey.expect("pending walk");
+        assert!(due < deadline, "directory walk did not finish");
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
+    }
+    assert_eq!(downloads.start_next(profile, 7, runtime)?, NOW);
+    active
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap();
     let worker = downloads.running.values().next().unwrap();
     let cancel = worker.cancel.subscribe();
     let db = rusqlite::Connection::open(root.join("runtime.sqlite")).unwrap();
