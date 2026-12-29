@@ -7,11 +7,17 @@ The status window shows fixed data. It never contacts the daemon or starts a tra
 ## Follow a running Sync service
 
 On Linux or macOS, the separate `activity` example connects to an existing service.
-Use a disposable profile with a download pair. From this directory, run:
+Use a disposable profile signed in through the CLI. From this directory, run:
 
 ```sh
 SYNC_ACTIVITY_PROFILE=/absolute/path/to/test-profile cargo run --frozen --example activity
 ```
+
+With no folder pairs, choose a put.io folder by clicking its name. **Open** lists
+its subfolders. Choose an existing local folder with the system picker. **Continue**
+asks the service for a download-only preview. Check the paths, size and warnings.
+Only **Start Downloads** applies the preview. If the listing changes, review a
+fresh preview. This example leaves start-at-login settings alone.
 
 Activity refreshes once a second. The service shares up to 20 active, queued and
 recently downloaded files across all pairs. A queued resume appears once it starts.
@@ -26,11 +32,14 @@ repository root, run the offline test with a temporary profile and local server:
 ```sh
 cargo build --frozen --manifest-path testing/environments/rune/Cargo.toml --example activity
 SYNC_LAB_ACTIVITY="$PWD/testing/environments/rune/target/debug/examples/activity" \
-  xvfb-run -a cargo test --frozen -p sync-lab --test desktop_activity -- --ignored
+  xvfb-run -a cargo test --frozen -p sync-lab --test desktop_activity -- --ignored --test-threads=1
 ```
 
-The test checks rendered snapshots and drives the open window by keyboard. It
-pauses and resumes from both clients, quits Activity and checks the completed file.
+The tests check rendered snapshots and drive the open window by keyboard. The
+first-run test sets `SYNC_ACTIVITY_DESTINATION` to preselect an empty directory
+instead of opening the system picker. It checks that a changed listing invalidates
+confirmation. The Activity test pauses and resumes from both clients. Both tests
+quit Activity and check the completed file.
 
 ## Try the download-only preview
 
