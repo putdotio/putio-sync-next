@@ -65,6 +65,11 @@ pub(super) fn sign_in(s: &Window, t: &Palette) -> El {
     let mut right = el();
     let cancel = || action(t, "cancel", "Cancel", false, |w, tx| w.cancel_link(tx));
     let (title, first, second) = match &s.sign_in {
+        SignIn::CancellingRequest => (
+            "Cancelling sign-in…",
+            "Waiting for the code request to finish.",
+            "Sync will discard the code.",
+        ),
         SignIn::FinishingCheck => (
             "Checking approval…",
             "An approval already in progress may still sign you in.",
@@ -74,16 +79,27 @@ pub(super) fn sign_in(s: &Window, t: &Palette) -> El {
             left = cancel();
             ("Getting a link code…", "Waiting for put.io.", "")
         }
-        SignIn::Linking { link, .. } => {
+        SignIn::Linking {
+            link,
+            browser_failed,
+            ..
+        } => {
             left = cancel();
-            right = action(t, "link", "Open put.io/link", true, |_, tx| {
-                let _ = tx.open_url("https://put.io/link");
+            right = action(t, "link", "Open put.io/link", true, |w, tx| {
+                w.sign_in.open_link(|url| tx.open_url(url));
             });
-            (
-                link.code.as_str(),
-                "Enter this code at put.io/link in your browser.",
-                "Keep this window open while you sign in.",
-            )
+            let (first, second) = if *browser_failed {
+                (
+                    "Couldn’t open your browser.",
+                    "Go to put.io/link in your browser and enter this code.",
+                )
+            } else {
+                (
+                    "Enter this code at put.io/link in your browser.",
+                    "Keep this window open while you sign in.",
+                )
+            };
+            (link.code.as_str(), first, second)
         }
         page => {
             if !s.pending {
