@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, io};
-use sync_client::{Command, State};
+use sync_client::{Action, ActivityState, Command, State};
 use sync_lab::installed::wait;
 use sync_lab::{ACCOUNT, Lab, Library};
 
@@ -324,6 +324,122 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
     lab.cloud.release();
     render(State::UpToDate, "Up to date")?;
     assert!(fs::read(local.join("coral.mkv"))? == expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn activity_cancels_only_the_active_download() -> io::Result<()> {
+    cancel_download(0)
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn activity_cancels_only_the_waiting_download() -> io::Result<()> {
+    cancel_download(1)
+}
+
+fn cancel_download(row: usize) -> io::Result<()> {
+    let mut library = Library::new(364);
+    let remote = library.folder(0, "Dives");
+    library.file(remote, "reef.mkv", 640_000);
+    library.file(remote, "coral.mkv", 320_000);
+    let files = library.tree(remote);
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("dives")?;
+    lab.cloud.hold();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("Dives", &local, remote)?;
+    let media = || {
+        lab.cloud
+            .take_requests()
+            .into_iter()
+            .filter_map(|line| {
+                let request = line.strip_prefix("GET https://s1.put.io/download/")?;
+                Some(request.split_whitespace().next()?.parse::<u64>().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut requests = Vec::new();
+    wait("first media request held", || {
+        requests.extend(media());
+        Ok(!requests.is_empty())
+    })?;
+    let window = Window::open(&lab, None)?;
+    window.title("Downloading")?;
+    let snapshot = daemon.call(Command::Snapshot)?;
+    let rows = snapshot.folders.expect("folders").activity;
+    assert_eq!(rows.len(), 2);
+    assert!(matches!(rows[0].state, ActivityState::Downloading { .. }));
+    assert!(matches!(rows[1].state, ActivityState::Waiting { .. }));
+    let target = &rows[row];
+    let sibling = &rows[1 - row];
+    let id = files[&target.path];
+    let sibling_id = files[&sibling.path];
+    assert_ne!(id, sibling_id);
+    assert_eq!(requests, [files[&rows[0].path]]);
+    let cancelled = local.join(&target.path);
+    let kept = local.join(&sibling.path);
+    let expected = lab.cloud.library(|library| library.bytes(id))?;
+    let sibling_bytes = lab.cloud.library(|library| library.bytes(sibling_id))?;
+    let token = target.cancel.clone().expect("Cancel download");
+    assert!(sibling.cancel.is_some());
+
+    let mut keys = vec!["Tab"; 5 + row];
+    keys.push("Return");
+    window.keys(&keys)?;
+    wait("only the sibling remains active", || {
+        assert!(!cancelled.try_exists()?);
+        let folders = daemon.call(Command::Snapshot)?.folders.expect("folders");
+        Ok(matches!(folders.activity.as_slice(), [file]
+            if file.path == sibling.path && matches!(file.state, ActivityState::Downloading { .. })))
+    })?;
+    assert!(
+        daemon
+            .call(Command::CancelDownload {
+                account: ACCOUNT,
+                revision: snapshot.revision,
+                name: target.pair.clone(),
+                token,
+            })
+            .is_err(),
+        "cancel token was accepted twice"
+    );
+    lab.cloud.release();
+    window.title("Up to date")?;
+    assert!(!cancelled.try_exists()?);
+    assert!(fs::read(&kept)? == sibling_bytes);
+    let completed = daemon.call(Command::Snapshot)?.folders.expect("folders");
+    assert_eq!(completed.activity.len(), 1);
+    assert_eq!(completed.activity[0].path, sibling.path);
+    assert_eq!(completed.activity[0].state, ActivityState::Downloaded);
+    assert!(completed.activity[0].cancel.is_none());
+    window.quit()?;
+    daemon.kill()?;
+
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let plan = daemon.settled_plan("Dives")?;
+    assert_eq!(plan.len(), 1, "{plan:?}");
+    assert_eq!(plan[0].action, Action::Deleted);
+    assert_eq!(plan[0].remote, Some(id));
+    assert!(!cancelled.try_exists()?);
+    assert!(fs::read(&kept)? == sibling_bytes);
+    requests.extend(media());
+    if row == 0 {
+        assert_eq!(requests, [id, sibling_id]);
+    } else {
+        assert_eq!(requests, [sibling_id]);
+    }
+
+    daemon.call(Command::RestoreDeleted {
+        account: ACCOUNT,
+        name: "Dives".into(),
+        remote: id,
+    })?;
+    wait("restored download published", || cancelled.try_exists())?;
+    assert!(fs::read(cancelled)? == expected);
+    assert!(fs::read(kept)? == sibling_bytes);
     Ok(())
 }
 
