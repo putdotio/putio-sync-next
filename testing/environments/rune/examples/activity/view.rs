@@ -393,6 +393,7 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
             let (message, warning) = match other {
                 Activity::Stopped(warning) => ("Sync is stopped", warning.as_deref()),
                 Activity::Message(message) => (*message, None),
+                Activity::Offline => (super::OFFLINE, None),
                 _ => unreachable!(),
             };
             let mut panel = col()

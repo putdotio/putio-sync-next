@@ -375,7 +375,16 @@ fn network_edits_keep_the_download_running_and_respect_a_newer_cli_limit() -> io
     window.keys(&["Tab", "ctrl+a", "0", "Return"])?;
     window.title("Network")?;
     check(initial.revision, initial.download_limit_kib)?;
-    window.keys(&["ctrl+a", "5", "1", "2", "Return"])?;
+    window.keys(&["ctrl+a", "5", "1", "2"])?;
+    let socket = lab.profile().join(sync_client::SOCKET);
+    let away = socket.with_extension("away");
+    fs::rename(&socket, &away)?;
+    window.title("Waiting for Sync")?;
+    window.keys(&["Return"])?;
+    fs::rename(&away, &socket)?;
+    window.title("Network")?;
+    check(initial.revision, initial.download_limit_kib)?;
+    window.keys(&["Return"])?;
     window.title("Downloading")?;
     let saved = initial.revision + 1;
     check(saved, 512)?;

@@ -18,6 +18,7 @@ use onboarding::Draft;
 use view::network::Network;
 
 const SIZE: (f32, f32) = (564.0, 386.0);
+const OFFLINE: &str = "Can’t reach the Sync service";
 
 #[derive(PartialEq)]
 enum Activity {
@@ -27,6 +28,7 @@ enum Activity {
         revision: u64,
     },
     Message(&'static str),
+    Offline,
     Stopped(Option<String>),
     Folders {
         account: u64,
@@ -70,7 +72,7 @@ fn read(profile: &Path) -> Activity {
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
             Activity::Message("Sync versions don’t match")
         }
-        Err(_) => Activity::Message("Can’t reach the Sync service"),
+        Err(_) => Activity::Offline,
     }
 }
 
@@ -194,7 +196,20 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     rates.expire(sampled, now, |delay| tx.wake_after_key(RATE, delay));
     let changed = changed || window.rates != rates;
     window.rates = rates;
+    // A failed read says nothing about the selected folder or the draft's revision.
+    if window.network.open() && next == Activity::Offline {
+        window.network.offline = true;
+        window.sampled = None;
+        if let Some(result) = reply {
+            window.pending = false;
+            window.network.confirm(&next, result, tx);
+        }
+        window.update_title(tx);
+        return true;
+    }
+    let reconnected = std::mem::take(&mut window.network.offline);
     if reply.is_none()
+        && !reconnected
         && next == window.activity
         && !matches!(
             window.recovery,
@@ -315,7 +330,7 @@ impl Window {
                     }),
                 Activity::Stopped(_) => "Stopped",
                 Activity::Empty { .. } => self.draft.title(),
-                Activity::Message(_) => "Activity",
+                Activity::Message(_) | Activity::Offline => "Activity",
             });
         tx.set_title(format!("put.io Sync · {title}"));
     }
@@ -412,7 +427,7 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    fn snapshot() -> Snapshot {
+    pub(super) fn snapshot() -> Snapshot {
         Snapshot {
             stopped: false,
             warning: None,

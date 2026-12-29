@@ -10,6 +10,7 @@ pub(crate) struct Network {
     source: Option<(u64, u64)>,
     value: TextEdit,
     pub(crate) saving: bool,
+    pub(crate) offline: bool,
     stale: bool,
     failed: bool,
 }
@@ -29,7 +30,9 @@ impl Network {
 
     pub(crate) fn title(&self) -> Option<&'static str> {
         self.source?;
-        Some(if self.stale {
+        Some(if self.offline {
+            "Waiting for Sync"
+        } else if self.stale {
             "Settings changed"
         } else {
             "Network"
@@ -64,6 +67,7 @@ impl Network {
             revision, limit, ..
         } = next
         else {
+            self.failed = true;
             return;
         };
         if !self.open() {
@@ -109,9 +113,16 @@ impl Window {
         if self.pending {
             return;
         }
-        let stale = std::mem::take(&mut self.network).stale;
+        let editor = std::mem::take(&mut self.network);
         tx.blur();
-        if stale
+        if editor.offline {
+            self.activity = Activity::Offline;
+            self.recovery.invalidate();
+            self.filter = super::Filter::All;
+            self.reveal = None;
+            self.index = 0;
+            self.update_title(tx);
+        } else if editor.stale
             || (self.filter == super::Filter::Issues
                 && matches!(self.recovery, super::Recovery::Idle))
         {
@@ -134,7 +145,10 @@ impl Window {
         let Some(kib) = self.network.limit() else {
             return;
         };
-        if self.pending || self.network.stale || self.network.source != Some((*account, *revision))
+        if self.pending
+            || self.network.stale
+            || self.network.offline
+            || self.network.source != Some((*account, *revision))
         {
             return;
         }
@@ -158,6 +172,22 @@ impl Window {
 
 fn effective(shared: u32, folder: Option<u32>) -> u32 {
     shared.min(folder.unwrap_or(DEFAULT))
+}
+
+#[test]
+fn a_new_account_without_folder_information_closes_the_editor() {
+    let mut editor = Network {
+        source: Some((7, 1)),
+        value: TextEdit::new("512"),
+        ..Network::default()
+    };
+    let next = super::super::activity(Snapshot {
+        account: Some(8),
+        ..super::super::tests::snapshot()
+    });
+    assert!(matches!(next, Activity::Message(_)));
+    editor.observe(&next);
+    assert!(!editor.open());
 }
 
 #[test]
@@ -261,14 +291,18 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
         )))
         .child(divider())
         .child(
-            line(if limit == Some(*current) {
+            line(if n.offline {
+                "Last known limit"
+            } else if limit == Some(*current) {
                 "Effective limit"
             } else {
                 "Current effective limit"
             })
             .child(label(format!("{effective} KiB/s"), 13.0, 590.0, ink)),
         );
-    let note = if n.stale {
+    let note = if n.offline {
+        super::super::OFFLINE
+    } else if n.stale {
         "Settings changed. Cancel and reopen Network to review the current limit."
     } else if n.failed {
         "Couldn’t confirm the limit. Check the current settings before trying again."
@@ -319,7 +353,7 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
             "save",
             if n.saving { "Saving…" } else { "Save" },
             Window::save_network,
-            locked || limit.is_none(),
+            locked || limit.is_none() || n.offline,
             true,
         ));
     col()
