@@ -126,6 +126,7 @@ mod estimates {
             files: rows
                 .iter()
                 .map(|&(pair, path, received)| ActivityFile {
+                    cancel: None,
                     pair: pair.into(),
                     path: path.into(),
                     state: ActivityState::Downloading {

@@ -31,6 +31,11 @@ The footer shows speed when every running file in the selected folder has a
 measurement. Estimates disappear on a stall or settings change. Use the magnifier
 to reveal a completed file in Finder or the Linux file manager. If Linux cannot
 select the file, Sync asks the desktop to open its containing folder.
+The circled × cancels the displayed version of one running or queued download.
+Other files keep downloading. Sync remembers the cancellation after restart.
+To bring it back, find its ID with `putio-sync plan NAME` and run
+`putio-sync folders restore NAME ID` against the same profile. An incomplete
+private staging file can still take up space.
 Use **Next Folder** to change pairs. Pause and Resume change the selected folder pair
 for every client. Closing the window leaves the service running. This example has
 no default profile and never launches the service. Headless renders take one snapshot.

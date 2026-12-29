@@ -328,6 +328,52 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
 }
 
 #[test]
+fn an_old_button_cannot_cancel_a_resumed_worker() -> io::Result<()> {
+    let mut library = Library::new(364);
+    let remote = library.folder(0, "Dives");
+    let file = library.file(remote, "reef.mkv", 640_000);
+    let expected = library.bytes(file)?;
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("dives")?;
+    lab.cloud.hold();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("Dives", &local, remote)?;
+    let started = || {
+        Ok(lab
+            .cloud
+            .take_requests()
+            .iter()
+            .any(|r| r.starts_with("GET https://s1.put.io/download/")))
+    };
+    wait("original worker", started)?;
+    let snapshot = daemon.call(Command::Snapshot)?;
+    let token = snapshot.folders.unwrap().activity[0]
+        .cancel
+        .clone()
+        .unwrap();
+    daemon.kill()?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    wait("resumed worker", started)?;
+    assert_eq!(daemon.call(Command::Snapshot)?.revision, snapshot.revision);
+    assert!(
+        daemon
+            .call(Command::CancelDownload {
+                account: ACCOUNT,
+                revision: snapshot.revision,
+                name: "Dives".into(),
+                token,
+            })
+            .is_err(),
+        "old button cancelled the resumed worker"
+    );
+    lab.cloud.release();
+    wait("resumed file", || local.join("reef.mkv").try_exists())?;
+    assert!(fs::read(local.join("reef.mkv"))? == expected);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn activity_cancels_only_the_active_download() -> io::Result<()> {
     cancel_download(0)
@@ -385,6 +431,22 @@ fn cancel_download(row: usize) -> io::Result<()> {
     let sibling_bytes = lab.cloud.library(|library| library.bytes(sibling_id))?;
     let token = target.cancel.clone().expect("Cancel download");
     assert!(sibling.cancel.is_some());
+    for (account, revision, name) in [
+        (ACCOUNT + 1, snapshot.revision, "Dives"),
+        (ACCOUNT, snapshot.revision + 1, "Dives"),
+        (ACCOUNT, snapshot.revision, "Other"),
+    ] {
+        assert!(
+            daemon
+                .call(Command::CancelDownload {
+                    account,
+                    revision,
+                    name: name.into(),
+                    token: token.clone(),
+                })
+                .is_err()
+        );
+    }
 
     let mut keys = vec!["Tab"; 5 + row];
     keys.push("Return");
@@ -406,6 +468,20 @@ fn cancel_download(row: usize) -> io::Result<()> {
             .is_err(),
         "cancel token was accepted twice"
     );
+    // Keep the sibling held across a refresh. Repeating Return after the
+    // selected row disappears must not activate the next Cancel button.
+    let repeat = Instant::now();
+    wait("sibling survives repeated Return", || {
+        window.keys(&["Return"])?;
+        let folders = daemon.call(Command::Snapshot)?.folders.expect("folders");
+        assert!(
+            folders
+                .activity
+                .iter()
+                .any(|file| file.path == sibling.path)
+        );
+        Ok(repeat.elapsed() >= Duration::from_millis(1400))
+    })?;
     lab.cloud.release();
     window.title("Up to date")?;
     assert!(!cancelled.try_exists()?);
