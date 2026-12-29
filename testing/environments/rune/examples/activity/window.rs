@@ -173,7 +173,8 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     else {
         return changed;
     };
-    if next == Activity::SignedOut && window.activity == next {
+    // A sign-out snapshot can precede the last folder read's reply.
+    if next == Activity::SignedOut && window.activity == next && !window.recovery.reading() {
         return window.link_update(reply, tx);
     }
     let interval = window
