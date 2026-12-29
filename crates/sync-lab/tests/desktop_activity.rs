@@ -387,8 +387,9 @@ if [ "${0##*/}" = gdbus ] && [ "$FAIL_GDBUS" = true ]; then exit 1; fi
             &item,
             "",
         ];
+        let folder_url = format!("{folder}/");
         if fallback {
-            args.extend(["xdg-open", folder.as_str()]);
+            args.extend(["xdg-open", folder_url.as_str()]);
         }
         assert_eq!(fs::read_to_string(calls)?, args.join("\n") + "\n");
         window.quit()?;
