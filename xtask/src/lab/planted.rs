@@ -1102,6 +1102,14 @@ const BUGS: &[Bug] = &[
     },
     Bug {
         breaks: LOGIN,
+        name: "a profile swap leaves a new login service enabled",
+        file: REACH,
+        from: "self.pin_matches(&expected).map_err(rollback)?;\n        let result = self.transfer(login, permissions, runs, expected);",
+        to: "self.pin_matches(&expected)?;\n        let result = self.transfer(login, permissions, runs, expected);",
+        catch: Catch::Test("autostart", "a_profile_swap_at_enable_rolls_back_only_a_new_login_service"),
+    },
+    Bug {
+        breaks: LOGIN,
         name: "a failed handover forgets its pin during recovery",
         file: REACH,
         from: "let result = self.transfer(login, permissions, runs, expected);",
