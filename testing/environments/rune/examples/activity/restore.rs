@@ -10,6 +10,7 @@ pub(super) enum Recovery {
     Loading {
         review: bool,
         previous: Option<Plan>,
+        checking: bool,
         retries: u8,
     },
     Checking {
@@ -19,6 +20,7 @@ pub(super) enum Recovery {
     Ready {
         plan: Plan,
         review: bool,
+        checking: bool,
     },
     Restoring,
     Failed,
@@ -105,6 +107,7 @@ impl Window {
             Recovery::Loading {
                 review,
                 previous: None,
+                checking: false,
                 retries,
             },
         );
@@ -133,6 +136,7 @@ impl Window {
         let Recovery::Loading {
             review,
             previous,
+            checking,
             retries,
         } = std::mem::take(&mut self.recovery)
         else {
@@ -149,14 +153,11 @@ impl Window {
             self.recovery = Recovery::Failed;
             return;
         };
-        if page
-            .items
-            .iter()
-            .any(|item| item.action == Action::Checking)
-        {
-            self.recovery = Recovery::Checking { review, retries };
-            return;
-        }
+        let checking = checking
+            || page
+                .items
+                .iter()
+                .any(|item| item.action == Action::Checking);
         let Some((plan, empty)) = append_files(previous, page) else {
             self.recovery = Recovery::Failed;
             return;
@@ -170,11 +171,19 @@ impl Window {
                 Recovery::Loading {
                     review,
                     previous: Some(plan),
+                    checking,
                     retries,
                 },
             );
+        } else if checking && plan.items.is_empty() {
+            self.recovery = Recovery::Checking { review, retries };
         } else {
-            self.recovery = Recovery::Ready { plan, review };
+            // Refreshing the plan would invalidate the buttons already on screen.
+            self.recovery = Recovery::Ready {
+                plan,
+                review,
+                checking,
+            };
         }
     }
 
@@ -182,7 +191,11 @@ impl Window {
         if self.pending {
             return;
         }
-        if let Recovery::Ready { plan, review } = std::mem::take(&mut self.recovery)
+        if let Recovery::Ready {
+            plan,
+            review,
+            checking,
+        } = std::mem::take(&mut self.recovery)
             && let Some(after) = plan.next
         {
             self.recovery_request(
@@ -193,6 +206,7 @@ impl Window {
                 Recovery::Loading {
                     review,
                     previous: Some(plan),
+                    checking,
                     retries: 5,
                 },
             );
@@ -244,7 +258,10 @@ fn paging_keeps_earlier_files_and_skips_folder_only_pages() {
         }],
         next,
     };
-    let first = page(1, Action::Deleted, Some(1));
+    let mut mixed = page(1, Action::Deleted, Some(1));
+    mixed.items.extend(page(4, Action::Checking, None).items);
+    let (first, empty) = append_files(None, mixed).unwrap();
+    assert!(!empty);
     let folders = page(2, Action::DeletedInside, Some(2));
     let (prior, empty) = append_files(Some(first), folders.clone()).unwrap();
     assert!(empty);

@@ -418,9 +418,11 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
     let mut recovery_summary = None;
     if s.filter == Filter::Issues {
         match &s.recovery {
-            Recovery::Ready { plan, review }
-                if pair.unavailable.is_none() && pair.state != Some(State::Unavailable) =>
-            {
+            Recovery::Ready {
+                plan,
+                review,
+                checking,
+            } if pair.unavailable.is_none() && pair.state != Some(State::Unavailable) => {
                 for file in &plan.items {
                     let Some(remote) = file.remote else { continue };
                     let name = file.path.to_string_lossy();
@@ -459,6 +461,9 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                 }
                 recovery_summary = match (*review, plan.items.len(), plan.next) {
                     (true, _, _) => Some("Check the list before restoring again.".into()),
+                    _ if *checking => {
+                        Some("Still checking files. Select Issues to refresh.".into())
+                    }
                     (_, _, Some(_)) => Some("More files available".into()),
                     (_, 0, _) => None,
                     (_, 1, _) => Some("1 file available to restore".into()),
