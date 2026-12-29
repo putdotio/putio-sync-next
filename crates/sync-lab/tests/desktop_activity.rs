@@ -444,6 +444,79 @@ fn an_old_button_cannot_cancel_a_resumed_worker() -> io::Result<()> {
 }
 
 #[test]
+fn cancelling_a_running_download_returns_live_activity() -> io::Result<()> {
+    check_cancel_reply(2)
+}
+
+#[test]
+fn cancelling_a_queued_download_returns_live_activity() -> io::Result<()> {
+    check_cancel_reply(1)
+}
+
+fn check_cancel_reply(workers: usize) -> io::Result<()> {
+    let mut library = Library::new(364);
+    let remote = library.folder(0, "Dives");
+    library.file(remote, "reef.mkv", 640_000);
+    library.file(remote, "coral.mkv", 320_000);
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((workers, Duration::from_secs(3600)));
+    let local = lab.local("dives")?;
+    lab.cloud.hold();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("Dives", &local, remote)?;
+    let mut requests = 0;
+    wait("all download workers held", || {
+        requests += lab
+            .cloud
+            .take_requests()
+            .iter()
+            .filter(|line| line.starts_with("GET https://s1.put.io/download/"))
+            .count();
+        Ok(requests == workers)
+    })?;
+
+    let snapshot = daemon.call(Command::Snapshot)?;
+    let rows = snapshot.folders.expect("folders").activity;
+    let [sibling, target] = rows.as_slice() else {
+        panic!("expected two downloads: {rows:?}");
+    };
+    let ActivityState::Downloading { received, total } = sibling.state else {
+        panic!("expected a running sibling: {sibling:?}");
+    };
+    assert!(sibling.cancel.is_some());
+    assert_ne!(sibling.path, target.path);
+    if workers == 1 {
+        assert!(matches!(target.state, ActivityState::Waiting { .. }));
+    } else {
+        assert!(matches!(target.state, ActivityState::Downloading { .. }));
+    }
+
+    let reply = daemon.call(Command::CancelDownload {
+        account: ACCOUNT,
+        revision: snapshot.revision,
+        name: "Dives".into(),
+        token: target.cancel.clone().expect("Cancel download"),
+    })?;
+    assert_eq!(reply.account, Some(ACCOUNT));
+    assert_eq!(reply.revision, snapshot.revision);
+    let folders = reply.folders.expect("folders in CancelDownload reply");
+    assert_eq!(folders.account, ACCOUNT);
+    let [pair] = folders.pairs.as_slice() else {
+        panic!("expected the configured pair: {:?}", folders.pairs);
+    };
+    assert_eq!(pair.name, "Dives");
+    assert_eq!(pair.local, local);
+    assert_eq!(pair.remote, remote);
+    assert_eq!(pair.state, Some(State::Downloading));
+    let progress = pair.downloads.expect("sibling progress");
+    assert_eq!(progress.running, 1);
+    assert_eq!((progress.received, progress.total), (received, total));
+    assert_eq!(folders.activity.as_slice(), std::slice::from_ref(sibling));
+    lab.cloud.release();
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn activity_cancels_only_the_active_download() -> io::Result<()> {
     cancel_download(0, false)
