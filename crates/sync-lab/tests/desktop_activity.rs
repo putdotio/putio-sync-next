@@ -328,6 +328,76 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn activity_waits_for_the_original_folder_before_resuming() -> io::Result<()> {
+    let mut library = Library::new(364);
+    let remote = library.folder(0, "Documentaries");
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(1)));
+    let local = lab.local("archive")?;
+    let away = local.with_file_name("away");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("Documentaries", &local, remote)?;
+    let window = Window::open(&lab, None)?;
+    window.title("Up to date")?;
+    fs::rename(&local, &away)?;
+    window.title("Folder unavailable")?;
+    assert!(!local.try_exists()?);
+    fs::create_dir(&local)?;
+    let replacement = daemon.call(Command::Folders)?.folders.unwrap();
+    assert!(replacement.pairs[0].unavailable.is_some());
+    assert!(!replacement.pairs[0].paused);
+    lab.cloud.take_requests();
+    let expected = lab.cloud.library(|library| {
+        let file = library.file(remote, "reef.mkv", 32_768);
+        library.bytes(file)
+    })?;
+    // Force a fresh comparison while the replacement is present and unpaused.
+    let refused = daemon.plan("Documentaries").unwrap_err();
+    assert_eq!(Some(refused.to_string()), replacement.pairs[0].unavailable);
+    let listing = format!("GET /v2/files/list?parent_id={remote}&");
+    let requests = lab.cloud.take_requests();
+    assert!(
+        requests.iter().any(|r| r.starts_with(&listing)),
+        "{requests:?}"
+    );
+    assert!(!requests.iter().any(|r| r.contains("/download")));
+    window.keys(&["Tab", "Tab", "Tab", "Tab", "Return"])?;
+    wait("pause while disconnected", || {
+        let folders = daemon.call(Command::Snapshot)?.folders.unwrap();
+        Ok(folders.pairs[0].paused && folders.pairs[0].unavailable.is_some())
+    })?;
+    assert!(fs::read_dir(&local)?.next().is_none());
+    fs::remove_dir(&local)?;
+    fs::rename(&away, &local)?;
+    window.title("Paused")?;
+    assert!(!local.join("reef.mkv").try_exists()?);
+    assert!(
+        !lab.cloud
+            .take_requests()
+            .iter()
+            .any(|r| r.contains("/download"))
+    );
+    window.xdotool(&[
+        "mousemove",
+        "--window",
+        &window.id,
+        "495",
+        "60",
+        "click",
+        "1",
+    ])?;
+    wait("download into the original folder", || {
+        local.join("reef.mkv").try_exists()
+    })?;
+    window.title("Up to date")?;
+    assert!(fs::read(local.join("reef.mkv"))? == expected);
+    window.quit()?;
+    assert!(!daemon.call(Command::Snapshot)?.folders.unwrap().pairs[0].paused);
+    Ok(())
+}
+
+#[test]
 fn an_old_button_cannot_cancel_a_resumed_worker() -> io::Result<()> {
     let mut library = Library::new(364);
     let remote = library.folder(0, "Dives");
