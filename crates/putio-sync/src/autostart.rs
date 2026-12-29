@@ -6,7 +6,7 @@
 use crate::failure::{Failure, reason};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -125,7 +125,7 @@ impl Permissions {
     }
 }
 
-fn write(path: &Path, text: &str) -> io::Result<()> {
+fn write(path: &Path, text: &str) -> io::Result<fs::File> {
     let folder = path.parent().ok_or(io::ErrorKind::NotFound)?;
     DirBuilder::new()
         .recursive(true)
@@ -140,7 +140,16 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
         .open(&staged)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
-    fs::rename(staged, path)
+    fs::rename(staged, path)?;
+    Ok(file)
+}
+
+/// Keep the actual file open so a later registration cannot reuse its inode.
+pub(crate) struct Registration {
+    file: fs::File,
+    new: bool,
+    #[cfg(target_os = "linux")]
+    enabled: bool,
 }
 
 /// A tool of the system, out of reach of a Ctrl-C in the terminal of the client.
@@ -280,11 +289,15 @@ impl Autostart {
     }
 
     /// Register the service from the next login on. This never starts or ends a daemon.
-    pub(crate) fn register_checked(&self, permissions: Permissions) -> Result<(), Failure> {
+    pub(crate) fn register_checked(
+        &self,
+        permissions: Permissions,
+    ) -> Result<Registration, Failure> {
         let save = |value| self.save(value, false).map_err(|e| self.write_error(e));
+        let new = !self.file.try_exists().map_err(|e| self.write_error(e))?;
         #[cfg(target_os = "linux")]
-        {
-            let new = !self.file.try_exists().map_err(|e| self.write_error(e))?;
+        let registration = {
+            let enabled = manager::enabled(self);
             let stopped = !new && permissions.running.is_none();
             let protected = if stopped {
                 manager::include_saved(self, permissions).map_err(|e| self.write_error(e))?
@@ -293,7 +306,7 @@ impl Autostart {
             };
             let failed =
                 "Sync could not reload its service. Try again with \"putio-sync autostart on\".";
-            save(protected)?;
+            let mut file = save(protected)?;
             if !manager::reload() {
                 if new {
                     fs::remove_file(&self.file).map_err(|e| self.write_error(e))?;
@@ -303,26 +316,54 @@ impl Autostart {
             // Only an explicit registration while stopped can relax an existing unit.
             let relaxing = protected.mask != permissions.mask;
             if relaxing {
-                save(permissions)?;
+                file = save(permissions)?;
                 if !manager::reload() {
                     save(protected)?;
                     return Err(Failure::Failed(failed.into()));
                 }
             }
+            let registration = Registration { file, new, enabled };
             if stopped {
                 let enabled = manager::register(self);
                 if relaxing && enabled.is_err() {
                     save(protected)?;
                     manager::reload();
                 }
-                return enabled;
+                return enabled.map(|()| registration);
             }
-        }
+            registration
+        };
         #[cfg(target_os = "macos")]
-        save(permissions)?;
-        manager::register(self).inspect_err(|_| {
-            let _ = self.remove();
-        })
+        let registration = Registration {
+            file: save(permissions)?,
+            new,
+        };
+        manager::register(self).map_err(|failure| self.rollback(&registration, failure))?;
+        Ok(registration)
+    }
+
+    /// Undo only this installation. Never unload a launchd job: it may own a running daemon.
+    pub(crate) fn rollback(&self, registration: &Registration, failure: Failure) -> Failure {
+        let undo = || -> io::Result<()> {
+            let saved = registration.file.metadata()?;
+            let current = || -> io::Result<bool> {
+                let named = self.file.symlink_metadata()?;
+                Ok((saved.dev(), saved.ino()) == (named.dev(), named.ino()))
+            };
+            #[cfg(target_os = "linux")]
+            if !registration.enabled && current()? {
+                manager::unregister(self);
+            }
+            if registration.new && current()? {
+                fs::remove_file(&self.file)?;
+                manager::reload();
+            }
+            Ok(())
+        };
+        match undo() {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => self.remove_error(error),
+            _ => failure,
+        }
     }
 
     /// Whether the system runs the daemon of this service now.
@@ -359,7 +400,7 @@ impl Autostart {
         Ok(permissions)
     }
 
-    fn save(&self, permissions: Permissions, repair: bool) -> io::Result<()> {
+    fn save(&self, permissions: Permissions, repair: bool) -> io::Result<fs::File> {
         #[cfg(target_os = "linux")]
         {
             manager::save(self, permissions, repair)
@@ -413,6 +454,14 @@ impl Autostart {
         written.is_ok() && (launching || manager::reload())
     }
 
+    fn remove_error(&self, error: io::Error) -> Failure {
+        let path = self.file.display();
+        Failure::Failed(format!(
+            "Sync still starts at login. Delete \"{path}\". {}",
+            reason(&error)
+        ))
+    }
+
     /// End the start at login. A running daemon goes on.
     pub fn remove(&self) -> Result<(), Failure> {
         manager::unregister(self);
@@ -420,13 +469,7 @@ impl Autostart {
             return Ok(());
         }
         match fs::remove_file(&self.file) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                let path = self.file.display();
-                Err(Failure::Failed(format!(
-                    "Sync still starts at login. Delete \"{path}\". {}",
-                    reason(&error)
-                )))
-            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(self.remove_error(error)),
             _ => {
                 manager::reload();
                 Ok(())
@@ -716,10 +759,10 @@ mod manager {
         service: &Autostart,
         permissions: Permissions,
         repair: bool,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<fs::File> {
         let mask = permissions.mask.unwrap_or(0o077);
         let text = unit_text(&service.program, &service.profile.to_string_lossy(), mask);
-        super::write(&service.file, &text)?;
+        let file = super::write(&service.file, &text)?;
         if permissions.running.is_some_and(|current| current != mask)
             && (repair || service.running())
         {
@@ -727,7 +770,7 @@ mod manager {
                 "Sync is still running with the old file permissions. To use the new permissions, run \"putio-sync stop\" and then \"putio-sync start\"."
             );
         }
-        Ok(())
+        Ok(file)
     }
 
     /// Another terminal can have another umask, which is no reason to repair the unit.

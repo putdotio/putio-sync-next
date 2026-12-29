@@ -408,6 +408,68 @@ fn a_handover_stops_when_the_profile_changes_during_the_stopped_check() -> io::R
 }
 
 #[test]
+fn a_profile_swap_at_enable_rolls_back_only_a_new_login_service() -> io::Result<()> {
+    for (existing, enabled, replaced) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let sync = installed(109)?;
+        let parked = allowed_profile(&sync)?;
+        fs::write(parked.join("login.promised"), "sentinel")?;
+        let lock = fs::read(parked.join("owner.lock"))?;
+        sync.start()?;
+        let original = sync.services()?;
+        let file = unit(&sync);
+        let link = sync.home.path().join(WANTS).join(file.file_name().unwrap());
+        if existing {
+            fs::create_dir_all(link.parent().unwrap())?;
+            fs::write(&file, "UMask=0077\n")?;
+        }
+        if enabled {
+            symlink(&file, &link)?;
+        }
+        let profile = sync.profile();
+        let moved = profile.with_extension("moved");
+        let mut swap = format!(
+            "mv '{}' '{}' && mv '{}' '{}'",
+            profile.display(),
+            moved.display(),
+            parked.display(),
+            profile.display()
+        );
+        if replaced {
+            swap.push_str(&format!(
+                "\n rm '{}' && echo later > '{}'",
+                file.display(),
+                file.display()
+            ));
+        }
+        let systemd = format!(
+            "{}\n disable) rm -f '{}';;",
+            working(&sync, &swap),
+            link.display()
+        );
+        let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+        assert!(moved.is_dir(), "{on:?}");
+        fs::rename(&profile, &parked)?;
+        fs::rename(&moved, &profile)?;
+        assert_eq!(on.code, Some(1), "{on:?}");
+        assert!(on.err.contains("moved or changed"), "{on:?}");
+        assert_eq!(sync.services()?, original);
+        assert_eq!(fs::read(parked.join("owner.lock"))?, lock);
+        assert_eq!(fs::read(parked.join("login.promised"))?, b"sentinel");
+        assert_eq!(file.try_exists()?, existing || replaced);
+        assert_eq!(link.is_symlink(), enabled || replaced);
+        if replaced {
+            assert_eq!(fs::read(&file)?, b"later\n");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_manager_query_cannot_redirect_handover_to_another_running_profile() -> io::Result<()> {
     let sync = installed(107)?;
     let other = installed(108)?;
@@ -431,6 +493,7 @@ fn a_manager_query_cannot_redirect_handover_to_another_running_profile() -> io::
     fs::rename(&moved, &profile)?;
     assert_eq!(other.services()?, replacement, "signaled the replacement");
     assert_eq!(sync.services()?, original);
+    assert!(!unit(&sync).try_exists()?);
     assert_eq!(on.code, Some(1), "{on:?}");
     assert!(on.err.contains("moved or changed"), "{on:?}");
     assert!(!sync.root.join("active").exists());
@@ -490,7 +553,7 @@ fn a_failed_handover_keeps_its_pin_before_recovery_side_effects() -> io::Result<
     let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
     assert_eq!(on.code, Some(1), "{on:?}");
     assert!(on.err.contains("moved or changed"), "{on:?}");
-    assert!(unit(&sync).exists(), "recovery removed the login service");
+    assert!(!unit(&sync).try_exists()?, "left a new login service");
     assert!(!sync.root.join("active").exists(), "recovery started Sync");
     assert_eq!(fs::read(sync.profile().join("owner.lock"))?, parked_lock);
     assert!(!saved_stopped(&sync.profile())?);
