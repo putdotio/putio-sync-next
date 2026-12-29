@@ -376,20 +376,34 @@ fn an_old_button_cannot_cancel_a_resumed_worker() -> io::Result<()> {
 #[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn activity_cancels_only_the_active_download() -> io::Result<()> {
-    cancel_download(0)
+    cancel_download(0, false)
 }
 
 #[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn activity_cancels_only_the_waiting_download() -> io::Result<()> {
-    cancel_download(1)
+    cancel_download(1, false)
 }
 
-fn cancel_download(row: usize) -> io::Result<()> {
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn cancelling_a_waiting_file_leaves_its_folder_absent_until_restore() -> io::Result<()> {
+    cancel_download(1, true)
+}
+
+fn cancel_download(row: usize, nested: bool) -> io::Result<()> {
     let mut library = Library::new(364);
     let remote = library.folder(0, "Dives");
-    library.file(remote, "reef.mkv", 640_000);
-    library.file(remote, "coral.mkv", 320_000);
+    let (first, second) = if nested {
+        (
+            library.folder(remote, "North"),
+            library.folder(remote, "South"),
+        )
+    } else {
+        (remote, remote)
+    };
+    library.file(first, "reef.mkv", 640_000);
+    library.file(second, "coral.mkv", 320_000);
     let files = library.tree(remote);
     let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
     lab.downloads = Some((1, Duration::from_secs(3600)));
@@ -426,6 +440,9 @@ fn cancel_download(row: usize) -> io::Result<()> {
     assert_ne!(id, sibling_id);
     assert_eq!(requests, [files[&rows[0].path]]);
     let cancelled = local.join(&target.path);
+    if nested {
+        assert!(!cancelled.parent().unwrap().try_exists()?);
+    }
     let kept = local.join(&sibling.path);
     let expected = lab.cloud.library(|library| library.bytes(id))?;
     let sibling_bytes = lab.cloud.library(|library| library.bytes(sibling_id))?;
@@ -485,6 +502,12 @@ fn cancel_download(row: usize) -> io::Result<()> {
     lab.cloud.release();
     window.title("Up to date")?;
     assert!(!cancelled.try_exists()?);
+    if nested {
+        assert!(
+            !cancelled.parent().unwrap().try_exists()?,
+            "Cancel created a folder"
+        );
+    }
     assert!(fs::read(&kept)? == sibling_bytes);
     let completed = daemon.call(Command::Snapshot)?.folders.expect("folders");
     assert_eq!(completed.activity.len(), 1);
@@ -496,10 +519,29 @@ fn cancel_download(row: usize) -> io::Result<()> {
 
     let daemon = lab.headless(&lab.cloud.token())?;
     let plan = daemon.settled_plan("Dives")?;
-    assert_eq!(plan.len(), 1, "{plan:?}");
-    assert_eq!(plan[0].action, Action::Deleted);
-    assert_eq!(plan[0].remote, Some(id));
+    let files = if nested {
+        assert_eq!(plan[0].action, Action::DeletedInside);
+        assert_eq!(plan[0].path, target.path.parent().unwrap());
+        assert_eq!(
+            plan[0].remote,
+            Some(if target.path.starts_with("North") {
+                first
+            } else {
+                second
+            })
+        );
+        &plan[1..]
+    } else {
+        &plan[..]
+    };
+    assert_eq!(files.len(), 1, "{plan:?}");
+    assert_eq!(files[0].action, Action::Deleted);
+    assert_eq!(files[0].remote, Some(id));
+    assert_eq!(files[0].path, target.path);
     assert!(!cancelled.try_exists()?);
+    if nested {
+        assert!(!cancelled.parent().unwrap().try_exists()?);
+    }
     assert!(fs::read(&kept)? == sibling_bytes);
     requests.extend(media());
     if row == 0 {
