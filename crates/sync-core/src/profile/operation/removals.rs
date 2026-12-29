@@ -650,6 +650,32 @@ impl Profile {
         self.schedule_reads(catalog, pair, scan, purpose)
     }
 
+    /// Finish what a user cancelled right before the service ended. Nothing else resumes
+    /// such a download, offers it again or lists it as cancelled.
+    fn finish_cancellations(
+        &mut self,
+        account: u64,
+        pair: &str,
+        read: &impl Fn() -> io::Result<Source>,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let pending: Vec<_> = self.journal.pending_requests().cloned().collect();
+        let mut finished = false;
+        for id in pending {
+            let op = self.journal.get(&id)?.ok_or_else(stale)?;
+            if op.directory.account == account
+                && op.directory.pair == pair
+                && op.automatic()
+                && matches!(op.outcome, Outcome::CleanupPending { .. })
+                && !self.running.contains(&id)
+            {
+                // A drive that is away keeps the request for the next survey.
+                finished |= self.cancel(account, &id, read, &mut *observe).is_ok();
+            }
+        }
+        Ok(finished)
+    }
+
     fn compare(
         &mut self,
         account: u64,
@@ -671,6 +697,12 @@ impl Profile {
                 return Ok(None);
             }
             self.verify_move(account, pair)?;
+            return Ok(Some(Survey {
+                again: true,
+                ..Survey::default()
+            }));
+        }
+        if self.finish_cancellations(account, pair, &read, &mut observe)? {
             return Ok(Some(Survey {
                 again: true,
                 ..Survey::default()

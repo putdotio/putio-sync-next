@@ -158,6 +158,30 @@ fn a_final_queued_cancellation_survives_a_directory_sync_error() -> io::Result<(
 }
 
 #[test]
+fn a_crash_while_cancelling_a_started_download_still_cancels_it() -> io::Result<()> {
+    let mut pair = Pair::new(&[OLD])?;
+    let request = pair.request(2)?;
+    let _ = pair.fetch_apart(&request, b"old")?;
+    let source = pair.source()?;
+    let crash = |at| match at {
+        Boundary::CleanupPending => Err(io::Error::other("crash")),
+        _ => Ok(()),
+    };
+    let cancelled = pair.profile.cancel(7, &request, || Ok(source), crash);
+    assert_eq!(cancelled.unwrap_err().to_string(), "crash");
+    let mut pair = pair.reopen()?;
+    assert!(pair.survey()?.is_empty());
+    assert_eq!(
+        pair.profile.operation(7, &request)?.outcome,
+        Outcome::Cancelled
+    );
+    pair.restore(2)?;
+    assert_eq!(pair.catch_up(&[OLD])?, [2]);
+    assert_eq!(pair.found("")?, holds("a", b"old"));
+    Ok(())
+}
+
+#[test]
 fn queued_cancellation_keeps_the_original_of_an_update() -> io::Result<()> {
     let mut pair = synced()?;
     pair.catalog = listing(&[NEW])?;

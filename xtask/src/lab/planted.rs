@@ -653,6 +653,16 @@ const BUGS: &[Bug] = &[
         catch: Catch::Core("profile::tests::staging_never_replaces_an_existing_pending_edit"),
     },
     Bug {
+        breaks: WAIT,
+        name: "a cancellation interrupted by a crash never ends",
+        file: REMOVALS,
+        from: "if self.finish_cancellations(account, pair, &read, &mut observe)? {",
+        to: "if false && self.finish_cancellations(account, pair, &read, &mut observe)? {",
+        catch: Catch::Core(
+            "profile::operation::removals::tests::renewed::a_crash_while_cancelling_a_started_download_still_cancels_it",
+        ),
+    },
+    Bug {
         breaks: EDITED,
         name: "Sync looks at the settings only between two downloads",
         file: SERVICE,
