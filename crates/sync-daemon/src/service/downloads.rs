@@ -1903,6 +1903,64 @@ fn recent_activity_keeps_only_the_latest_arrival_per_path_until_pause() {
     assert!(downloads.recent.is_empty());
 }
 
+#[cfg(test)]
+impl Pair {
+    fn wait_for_scan(&self, deadline: Instant) -> bool {
+        if !self.scan.pending() {
+            return false;
+        }
+        let due = self.survey.expect("pending walk");
+        assert!(due < deadline, "directory walk did not finish");
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        assert!(Instant::now() < deadline, "directory walk did not finish");
+        true
+    }
+
+    fn survey_until_complete(&mut self, name: &str, profile: &mut Profile) -> Vec<String> {
+        let deadline = Instant::now() + SHORT;
+        loop {
+            let outdated = survey(name, self, profile, 7, None);
+            if !self.wait_for_scan(deadline) {
+                return outdated;
+            }
+            assert!(outdated.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+impl Downloads {
+    fn finish_scan(
+        &mut self,
+        name: &str,
+        deadline: Instant,
+        owner: &mut Owner,
+        profile: &mut Profile,
+        runtime: &Runtime,
+    ) -> io::Result<()> {
+        while self.pairs[name].wait_for_scan(deadline) {
+            let now = Instant::now();
+            assert_eq!(self.due_survey(now).unwrap().0, name);
+            assert!(self.compare_next(owner, now, profile, 7, runtime)?);
+        }
+        Ok(())
+    }
+
+    fn compare_until_complete(
+        &mut self,
+        name: &str,
+        now: Instant,
+        owner: &mut Owner,
+        profile: &mut Profile,
+        runtime: &Runtime,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + SHORT;
+        assert_eq!(self.due_survey(now).unwrap().0, name);
+        assert!(self.compare_next(owner, now, profile, 7, runtime)?);
+        self.finish_scan(name, deadline, owner, profile, runtime)
+    }
+}
+
 #[test]
 fn a_cancelled_update_is_held_back_in_status() -> io::Result<()> {
     use folders::{Catalog, Entry, FileId};
@@ -1963,7 +2021,7 @@ fn a_cancelled_update_is_held_back_in_status() -> io::Result<()> {
     let pair = downloads.pairs.get_mut("films").unwrap();
     pair.source = Some(source);
     pair.check = Instant::now() + SHORT;
-    survey("films", pair, &mut profile, 7, None);
+    pair.survey_until_complete("films", &mut profile);
     assert!(pair.next.is_empty());
     let mut snapshot = super::glance(&profile, Some(&new), None, None)?;
     let warning = downloads.show(&profile, &mut snapshot);
@@ -2326,7 +2384,7 @@ pub(super) fn exercise_hint(
         pair.hint.note(Instant::now(), None);
         pair.hint.checked(Instant::now(), Duration::ZERO, SHORT);
     }
-    assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
+    downloads.compare_until_complete("films", Instant::now(), owner, profile, runtime)?;
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
     let worker = downloads.running.values().next().expect("a start");
     let request = worker.request.clone();
@@ -2346,7 +2404,7 @@ pub(super) fn exercise_hint(
     if !during {
         assert!(pair.hint.at().unwrap() > Instant::now());
         pair.survey = Some(Instant::now());
-        assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
+        downloads.compare_until_complete("films", Instant::now(), owner, profile, runtime)?;
         let pair = downloads.pairs.get_mut("films").unwrap();
         pair.next.retain(|next| matches!(next, Next::Resume(_)));
         assert_eq!(downloads.start_next(profile, 7, runtime)?, NOW);
@@ -2356,7 +2414,7 @@ pub(super) fn exercise_hint(
     assert!(!first.exists());
     post();
     downloads.hear(owner);
-    assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
+    downloads.compare_until_complete("films", Instant::now(), owner, profile, runtime)?;
     assert!(!first.exists(), "a second move invalidated the listing");
     if during {
         assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
@@ -2370,7 +2428,7 @@ pub(super) fn exercise_hint(
         assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
         assert!(first.with_file_name("second").exists());
         downloads.check("films", Schedule::SHIPPED, owner, profile, runtime, inbox)?;
-        assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
+        downloads.compare_until_complete("films", Instant::now(), owner, profile, runtime)?;
         assert!(!first.exists());
     }
     assert_eq!(downloads.pairs["films"].check, full);
@@ -2599,7 +2657,7 @@ pub(super) fn exercise_pairs(
         pair.source = Some(source.clone());
         let now = Instant::now();
         pair.checked(now, now, schedule, false);
-        survey(name, pair, &mut profile, 7, None);
+        pair.survey_until_complete(name, &mut profile);
         assert_eq!(downloads.start_next(&mut profile, 7, runtime)?, NOW);
     }
     let moving = matches!(noise, Noise::Move);
@@ -2636,7 +2694,7 @@ pub(super) fn exercise_pairs(
             continue;
         }
         assert!(!base.join(name).join("first").exists());
-        survey(name, pair, &mut profile, 7, None);
+        pair.survey_until_complete(name, &mut profile);
         assert!(matches!(pair.next.front(), Some(Next::Resume(_))));
     }
     if moving {
@@ -2670,7 +2728,7 @@ pub(super) fn exercise_pairs(
         if matches!(noise, Noise::Outside) {
             assert!(downloads.pairs.values().all(|p| p.hint.parents.is_none()));
         }
-        assert!(downloads.compare_next(owner, now, &mut profile, 7, runtime)?);
+        downloads.compare_until_complete(name, now, owner, &mut profile, runtime)?;
         if downloads.surveyed {
             assert_eq!(downloads.step(owner, &mut profile, runtime, inbox)?, NOW);
         }
@@ -2726,12 +2784,7 @@ pub(super) fn exercise_failed_cleanup(
         assert!(downloads.pairs["films"].scan.pending());
         resume.send(()).unwrap();
     }
-    while downloads.pairs["films"].scan.pending() {
-        let due = downloads.pairs["films"].survey.expect("pending walk");
-        assert!(due < deadline, "directory walk did not finish");
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
-    }
+    downloads.finish_scan("films", deadline, owner, profile, runtime)?;
     assert_eq!(downloads.start_next(profile, 7, runtime)?, NOW);
     active
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -2776,7 +2829,7 @@ pub(super) fn exercise_queued_download(
     let before = deadline - Duration::from_nanos(1);
     pair.survey = Some(before);
     pair.check = deadline;
-    assert!(downloads.compare_next(owner, before, profile, 7, runtime)?);
+    downloads.compare_until_complete("films", before, owner, profile, runtime)?;
     assert_eq!(downloads.pairs["films"].check, deadline);
     assert!(!downloads.has_slot());
     let mut view = owner.glance(profile)?;
@@ -2842,7 +2895,8 @@ pub(super) fn exercise_queued_download(
     std::fs::rename(&local, &away)?;
     let (name, pair) = downloads.due_survey(Instant::now()).unwrap();
     pair.surveys.failures = 5;
-    assert!(survey(name, pair, profile, 7, None).is_empty());
+    assert_eq!(name, "films");
+    assert!(pair.survey_until_complete(name, profile).is_empty());
     let retry = pair.surveys.until.unwrap();
     let full = pair.check;
     for _ in 0..2 {
@@ -2877,11 +2931,12 @@ pub(super) fn exercise_queued_download(
         assert!(downloads.due_survey(retry).is_none());
         downloads.check("films", schedule, owner, profile, runtime, inbox)?;
         assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+        downloads.finish_scan("films", Instant::now() + SHORT, owner, profile, runtime)?;
     } else {
         downloads.wake([local].into(), returned);
         let resume = returned + Duration::from_secs(6);
         assert_eq!(downloads.next_wake(), Some(resume));
-        assert!(downloads.compare_next(owner, resume, profile, 7, runtime)?);
+        downloads.compare_until_complete("films", resume, owner, profile, runtime)?;
     }
     assert_eq!(downloads.pairs["films"].surveys.failures, 0);
     let next = &downloads.pairs["films"].next;
@@ -2929,7 +2984,7 @@ pub(super) fn exercise_move(
         }
     };
     downloads.check("films", schedule, owner, profile, runtime, inbox)?;
-    assert!(downloads.compare_next(owner, Instant::now(), profile, 7, runtime)?);
+    downloads.compare_until_complete("films", Instant::now(), owner, profile, runtime)?;
     assert!(downloads.pairs["films"].reading);
     idle(profile);
     downloads.pairs.get_mut("films").unwrap().check = Instant::now();
@@ -2954,6 +3009,7 @@ pub(super) fn exercise_move(
         assert!(downloads.pairs["films"].fresh());
     }
     assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+    downloads.finish_scan("films", Instant::now() + SHORT, owner, profile, runtime)?;
     if !matches!(relist, Relist::Success) {
         assert!(
             !profile.has_unresolved_moves() && old.exists() && !new.exists(),
@@ -2962,6 +3018,7 @@ pub(super) fn exercise_move(
         assert!(downloads.pairs["films"].reading);
         idle(profile);
         assert_eq!(downloads.step(owner, profile, runtime, inbox)?, NOW);
+        downloads.finish_scan("films", Instant::now() + SHORT, owner, profile, runtime)?;
     }
     // A fresh comparison submits the rename. Drive the owner through both replies.
     assert!(profile.unresolved_move(7, "films"));
