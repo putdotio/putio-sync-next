@@ -633,6 +633,75 @@ fn cancel_download(row: usize, nested: bool) -> io::Result<()> {
 
 #[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn issues_requires_a_fresh_click_to_restore_only_the_selected_nested_file() -> io::Result<()> {
+    let mut library = Library::new(364);
+    let remote = library.folder(0, "Dives");
+    let nested = library.folder(remote, "Reef");
+    let first = library.file(nested, "01.mkv", 32_768);
+    let second = library.file(nested, "02.mkv", 16_384);
+    let expected = library.bytes(second)?;
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("dives")?;
+    let sibling = local.join("Reef/01.mkv");
+    let selected = local.join("Reef/02.mkv");
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("Dives", &local, remote)?;
+    let up_to_date = || {
+        let folders = daemon.call(Command::Snapshot)?.folders.expect("folders");
+        Ok(folders.pairs[0].state == Some(State::UpToDate))
+    };
+    wait("both nested downloads complete", up_to_date)?;
+    fs::remove_file(&sibling)?;
+    fs::remove_file(&selected)?;
+    lab.cloud.take_requests();
+
+    let window = Window::open(&lab, None)?;
+    window.title("Up to date")?;
+    window.keys(&["Tab", "Tab", "Tab", "Return"])?;
+    window.title("Restore files")?;
+    let restore_second = || {
+        window.xdotool(&[
+            "mousemove",
+            "--window",
+            &window.id,
+            "522",
+            "182",
+            "click",
+            "1",
+        ])
+    };
+
+    // Another client replaces the plan after Desktop has rendered its buttons.
+    let plan = daemon.plan("Dives")?;
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    for (item, id) in plan.iter().zip([first, second]) {
+        assert_eq!(item.action, Action::Deleted);
+        assert_eq!(item.remote, Some(id));
+    }
+    restore_second()?;
+    window.title("Review files again")?;
+    assert!(!selected.try_exists()?);
+    assert!(!sibling.try_exists()?);
+    for request in lab.cloud.take_requests() {
+        assert!(!request.contains("/download"), "{request}");
+    }
+
+    restore_second()?;
+    wait("selected file restored", || selected.try_exists())?;
+    wait("restore complete", up_to_date)?;
+    window.title("Restore files")?;
+    assert!(fs::read(selected)? == expected);
+    assert!(!sibling.try_exists()?);
+    let remaining = daemon.settled_plan("Dives")?;
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining[0].action, Action::Deleted);
+    assert_eq!(remaining[0].remote, Some(first));
+    window.quit()
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn reveal_selects_the_downloaded_file_or_opens_its_parent() -> io::Result<()> {
     let mut library = Library::new(364);
     let remote = library.folder(0, "Dives");
