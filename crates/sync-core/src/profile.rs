@@ -4,6 +4,7 @@ use crate::folders::{
 use crate::limit::{self, KEY as LIMIT, MAX_CONFIG, STALE};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, openat, renameat_with};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -520,6 +521,9 @@ pub struct Planned {
     pub items: Vec<folders::PlanItem>,
     /// How many of the items are proposed changes.
     pub changes: usize,
+    revision: u64,
+    scope: Vec<u8>,
+    versions: BTreeMap<u64, crate::planner::Version>,
 }
 
 pub struct Proposal {
@@ -909,6 +913,13 @@ impl Profile {
         self.planned = None;
         let mut poll = self.poll(catalog, &name)?;
         self.hold_shared(catalog, &mut poll)?;
+        let scope = journal::scope(&poll.baseline.directory, &poll.identity)?;
+        let versions = poll
+            .restorable
+            .iter()
+            .filter_map(|item| item.remote)
+            .filter_map(|id| Some((id, catalog.version(id)?)))
+            .collect();
         let (items, changes) = poll.listed(catalog);
         Ok(self.planned.insert(Planned {
             token: folders::nonce()?,
@@ -916,6 +927,9 @@ impl Profile {
             name,
             items,
             changes,
+            revision: self.revision,
+            scope,
+            versions,
         }))
     }
 

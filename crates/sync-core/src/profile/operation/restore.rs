@@ -110,13 +110,51 @@ impl Profile {
                 "Nothing with ID {id} can be restored. To list files and updates you can restore, run \"putio-sync plan {name}\"."
             )));
         }
-        for &file in &files {
-            self.running.forget_attempts(&(key.clone(), file));
-            if let Some(op) = self.journal.download(&key, file)? {
+        self.request_restores(catalog, &key, &files)
+    }
+
+    /// Accept one file from the last plan only while its pair, path, action and version
+    /// still match. After acceptance the usual restore rules apply.
+    pub fn restore_file(
+        &mut self,
+        catalog: &Catalog,
+        name: &str,
+        id: u64,
+        token: &str,
+    ) -> io::Result<()> {
+        self.running()?;
+        let expired = || io::Error::other("Restore expired. Refresh the file list and try again.");
+        let plan = self.planned(token).ok_or_else(expired)?;
+        let account = catalog.account();
+        if plan.account != account || plan.name != name || plan.revision != self.revision {
+            return Err(expired());
+        }
+        let version = plan.versions.get(&id).ok_or_else(expired)?;
+        if catalog.is_folder(id) || catalog.version(id) != Some(*version) {
+            return Err(expired());
+        }
+        let expected = plan.items[plan.changes..]
+            .iter()
+            .find(|item| item.remote == Some(id))
+            .ok_or_else(expired)?;
+        let poll = self.poll(catalog, name)?;
+        let key = scope(&poll.baseline.directory, &poll.identity)?;
+        if poll.mode != Mode::Download || key != plan.scope || !poll.restorable.contains(expected) {
+            return Err(expired());
+        }
+        self.request_restores(catalog, &key, &[id])?;
+        self.planned = None;
+        Ok(())
+    }
+
+    fn request_restores(&mut self, catalog: &Catalog, key: &[u8], files: &[u64]) -> io::Result<()> {
+        for &file in files {
+            self.running.forget_attempts(&(key.to_vec(), file));
+            if let Some(op) = self.journal.download(key, file)? {
                 self.renew_attempts(op)?;
             }
         }
-        self.journal.begin_restores(&key, &files, catalog.age)
+        self.journal.begin_restores(key, files, catalog.age)
     }
 
     /// Forget the wish for files that match again or that left the folder on put.io. A listing from
