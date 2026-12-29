@@ -5,6 +5,11 @@ use sync_client::{ActivityFile, ActivityState, Command, Pair, State};
 mod setup;
 
 // Paper: macOS / Daily use / Activity. Window controls belong to the host.
+const REVEAL: Icon = Icon {
+    name: "reveal",
+    view: 16.0,
+    body: r#"<circle cx="6.5" cy="6.5" r="5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="m10 10 4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
 const FOLDER: Icon = Icon {
     name: "folder",
     view: 256.0,
@@ -44,6 +49,7 @@ pub(super) enum Filter {
 }
 
 struct Palette {
+    reveal: Color,
     chrome: Color,
     surface: Color,
     foreground: Color,
@@ -60,6 +66,7 @@ impl Palette {
     fn new(dark: bool) -> Self {
         let pick = |light, night| Color::srgb(if dark { night } else { light });
         Self {
+            reveal: pick(0x72727a, 0xe2e4eb),
             chrome: pick(0xf5f5f7, 0x29292b),
             surface: pick(0xffffff, 0x1f1f21),
             foreground: pick(0x1d1d1f, 0xf6f6f8),
@@ -169,6 +176,7 @@ fn item(
     subtitle: &str,
     detail: &str,
     progress: Option<f32>,
+    control: Option<El>,
 ) -> El {
     let mut body = col()
         .gap(4.0)
@@ -207,7 +215,7 @@ fn item(
                 .child(body)
                 .child(el().h(1.0).fill(t.divider)),
         )
-        .child(el().w(16.0))
+        .child(control.unwrap_or_else(el).w(16.0))
 }
 
 fn fraction(received: u64, total: u64) -> Option<f32> {
@@ -217,7 +225,7 @@ fn fraction(received: u64, total: u64) -> Option<f32> {
     Some(received as f32 / total as f32)
 }
 
-fn file_row(t: &Palette, file: &ActivityFile) -> El {
+fn file_row(t: &Palette, file: &ActivityFile, estimate: Option<String>) -> El {
     let extension = file
         .path
         .extension()
@@ -237,14 +245,28 @@ fn file_row(t: &Palette, file: &ActivityFile) -> El {
                 symbol,
                 &name,
                 &amount,
-                "Downloading",
+                estimate.as_deref().unwrap_or("Downloading"),
                 fraction(received, total),
+                None,
             )
         }
-        ActivityState::Waiting { total } => {
-            item(t, symbol, &name, "Waiting to download", &bytes(total), None)
+        ActivityState::Waiting { total } => item(
+            t,
+            symbol,
+            &name,
+            "Waiting to download",
+            &bytes(total),
+            None,
+            None,
+        ),
+        ActivityState::Downloaded => {
+            let target = file.clone();
+            let reveal = button("reveal", "Reveal", move |w, _| w.reveal(&target))
+                .label(format!("Reveal {name} in folder"))
+                .h(26.0)
+                .child(icon(&REVEAL, 16.0).color(t.reveal).a11y_hidden());
+            item(t, symbol, &name, "Downloaded", "", None, Some(reveal))
         }
-        ActivityState::Downloaded => item(t, symbol, &name, "Downloaded", "", None),
     }
 }
 
@@ -324,17 +346,25 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                 notice.unwrap_or("Needs attention"),
                 "",
                 None,
+                None,
             )
             .key("warning"),
         );
     }
     let mut displayed = false;
     if s.filter != Filter::Issues {
-        for file in files.iter().filter(|f| f.pair == pair.name) {
+        for (i, file) in files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.pair == pair.name)
+        {
             if s.filter == Filter::Progress && file.state == ActivityState::Downloaded {
                 continue;
             }
-            list = list.child(file_row(&t, file).key(format!("file:{}", file.path.display())));
+            list = list.child(
+                file_row(&t, file, s.rates.remaining(i, file))
+                    .key(format!("file:{}", file.path.display())),
+            );
             displayed = true;
         }
     }
@@ -351,8 +381,18 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                 .map(|f| format!("{} of {} files", f.here, f.total))
                 .unwrap_or_default()
         };
-        list = list
-            .child(item(&t, &FOLDER, &pair.name, status(pair), &detail, progress).key("folder"));
+        list = list.child(
+            item(
+                &t,
+                &FOLDER,
+                &pair.name,
+                status(pair),
+                &detail,
+                progress,
+                None,
+            )
+            .key("folder"),
+        );
     } else if !displayed
         && (s.filter == Filter::Progress || (notice.is_none() && pair.problems == 0))
     {
@@ -370,13 +410,18 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
     }
     let count = pairs.len();
     let remaining = downloads.running + downloads.waiting + downloads.held;
-    let summary = match remaining {
+    let mut summary = match remaining {
         0 => status(pair).to_owned(),
         1 => "1 file remaining".to_owned(),
         n => format!("{n} files remaining"),
     };
+    if let Some(speed) = s.rates.speed(files, &pair.name, downloads.running) {
+        summary.push_str(&format!(" · {}/s", bytes(speed)));
+    }
     let mut footer = row().key("footer").px(19.0).h(38.0).gap(14.0).center_y();
-    if displayed || count > 1 {
+    if s.reveal_failed {
+        summary = "Couldn’t reveal the file. Check the sync folder.".into();
+    } else if displayed || count > 1 {
         footer = footer
             .child(label(&pair.name, 12.0, 400.0, t.secondary))
             .child(label("·", 12.0, 400.0, t.secondary));
@@ -385,6 +430,8 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
     if count > 1 {
         footer = footer.child(
             button("next", "Next Folder", move |w, _| {
+                w.reveal = None;
+                w.reveal_failed = false;
                 w.index = (w.index + 1) % count
             })
             .child(label("Next Folder", 12.0, 400.0, t.link)),
