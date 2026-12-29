@@ -402,15 +402,18 @@ fn serve(
             response,
         )) = incoming
         {
-            let reply = match owner.glance(&profile) {
-                Ok(snapshot) => {
+            let reply = match glance(&profile, None, None, None) {
+                Ok(mut state) => {
+                    state.account = owner.account();
                     let scope = (account, revision);
-                    match fetches.cancel_download(&mut profile, &owner, scope, &name, &token) {
+                    match fetches.cancel_download(&mut profile, &state, scope, &name, &token) {
                         Ok(Some(worker)) => {
                             worker.wait_for_cancel(account, response);
                             continue;
                         }
-                        Ok(None) => Ok(fetches.cancel_reply(&profile, snapshot)),
+                        Ok(None) => {
+                            Ok(fetches.cancel_reply(&profile, state, owner.glance(&profile)))
+                        }
                         Err(error) => Err(error),
                     }
                 }

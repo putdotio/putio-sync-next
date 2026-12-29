@@ -657,16 +657,16 @@ impl Downloads {
     pub(super) fn cancel_download(
         &mut self,
         profile: &mut Profile,
-        owner: &Owner,
+        state: &sync_client::Snapshot,
         scope: (u64, u64),
         name: &str,
         token: &str,
     ) -> io::Result<Option<&mut Worker>> {
         let (account, revision) = scope;
-        if owner.account() != Some(account)
+        if state.account != Some(account)
             || self.current != Some(scope)
-            || profile.runtime()?.1
-            || profile.current()?.0 != revision
+            || state.stopped
+            || state.revision != revision
         {
             return Err(changed_download());
         }
@@ -709,18 +709,26 @@ impl Downloads {
     pub(super) fn cancel_reply(
         &self,
         profile: &Profile,
-        mut snapshot: sync_client::Snapshot,
+        mut fallback: sync_client::Snapshot,
+        status: io::Result<sync_client::Snapshot>,
     ) -> sync_client::Snapshot {
+        // The cancellation is already durable. A failed folder read must not
+        // turn it into a failed command or offer a stale row for another click.
+        let mut snapshot = match status {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                if let Ok((cursor, _)) = profile.runtime() {
+                    fallback.cursor = cursor;
+                }
+                super::tell(
+                    &mut fallback,
+                    &format!("Download cancelled. Could not refresh sync status: {error}"),
+                );
+                return fallback;
+            }
+        };
         let line = self.show(profile, &mut snapshot);
         snapshot.warning = snapshot.warning.or(line);
-        // The cancellation is durable even if the status read now fails.
-        match profile.runtime() {
-            Ok((cursor, _)) => snapshot.cursor = cursor,
-            Err(error) => super::tell(
-                &mut snapshot,
-                &format!("Download cancelled. Could not refresh sync status: {error}"),
-            ),
-        }
         snapshot
     }
 
@@ -1516,10 +1524,11 @@ impl Downloads {
         profile: &mut Profile,
         account: u64,
         worker: &Worker,
-    ) -> io::Result<()> {
+    ) -> io::Result<sync_client::Snapshot> {
         // The revision guarded the click. A limit change while the writer stopped
         // must not revive the exact request that the user already cancelled.
-        if self.current != Some((account, profile.current()?.0)) || profile.runtime()?.1 {
+        let mut state = super::glance(profile, None, None, None)?;
+        if self.current != Some((account, state.revision)) || state.stopped {
             return Err(changed_download());
         }
         let pair = self
@@ -1527,7 +1536,9 @@ impl Downloads {
             .get_mut(&worker.pair)
             .filter(|pair| pair.connects(&worker.settings))
             .ok_or_else(changed_download)?;
-        cancel_request(profile, account, pair, &worker.request)
+        cancel_request(profile, account, pair, &worker.request)?;
+        state.account = Some(account);
+        Ok(state)
     }
 
     /// Publish a finished file, or decide when to continue. After a pause, only record how the
@@ -1556,10 +1567,9 @@ impl Downloads {
         if let Some((account, response)) = worker.cancelling.take() {
             // finish_fetch has released the writer's lease. Never publish this result,
             // even if it finished just before the cancellation signal.
-            let reply = glance(profile).and_then(|snapshot| {
-                self.finish_cancel(profile, account, &worker)?;
-                Ok(self.cancel_reply(profile, snapshot))
-            });
+            let reply = self
+                .finish_cancel(profile, account, &worker)
+                .map(|state| self.cancel_reply(profile, state, glance(profile)));
             if let Err(error) = response.reply(reply.map_err(|e| e.to_string())) {
                 eprintln!("Service connection closed: {}", error.kind());
             }
@@ -2359,6 +2369,36 @@ fn a_listed_file_with_a_pending_update_leaves_other_files_a_retry() -> io::Resul
     assert_eq!(pair.next_survey(None), Some(retry));
     pair.hint.note(retry, None);
     assert_eq!(pair.next_survey(None), None);
+    Ok(())
+}
+
+#[test]
+fn a_failed_folder_view_still_acknowledges_a_saved_cancellation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut profile, source) = two_pairs(&dir.path().canonicalize()?)?;
+    let downloads = Downloads::new(Some(Schedule::SHIPPED));
+    let mut state = super::glance(&profile, None, None, None)?;
+    state.account = Some(7);
+    let before = state.cursor;
+    profile.cancel_queued_download(&source, "films", 11)?;
+    let failed = || Err(io::Error::other("cannot read folders"));
+    let reply = downloads.cancel_reply(&profile, state.clone(), failed());
+    assert_eq!(reply.account, Some(7));
+    assert!(reply.cursor > before);
+    assert_eq!(reply.cursor, profile.runtime()?.0);
+    assert!(reply.folders.is_none());
+    let warning = reply.warning.unwrap();
+    assert!(warning.contains("Download cancelled"));
+    assert!(warning.contains("cannot read folders"));
+    let db = rusqlite::Connection::open(dir.path().join("profile/runtime.sqlite")).unwrap();
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(profile.runtime().is_err());
+    let reply = downloads.cancel_reply(&profile, state, failed());
+    db.execute_batch("COMMIT").unwrap();
+    assert_eq!(reply.account, Some(7));
+    assert_eq!(reply.cursor, before);
+    assert!(reply.folders.is_none());
+    assert!(reply.warning.unwrap().contains("Download cancelled"));
     Ok(())
 }
 
