@@ -2827,9 +2827,16 @@ pub(super) fn exercise_queued_download(
     let pair = downloads.pairs.get_mut("films").unwrap();
     let deadline = Instant::now();
     let before = deadline - Duration::from_nanos(1);
-    pair.survey = Some(before);
     pair.check = deadline;
-    downloads.compare_until_complete("films", before, owner, profile, runtime)?;
+    // Even if the walk yields, the completing turn must start before the
+    // listing deadline and observe it crossed only after comparison.
+    loop {
+        downloads.pairs.get_mut("films").unwrap().survey = Some(before);
+        assert!(downloads.compare_next(owner, before, profile, 7, runtime)?);
+        if !downloads.pairs["films"].wait_for_scan(deadline + SHORT) {
+            break;
+        }
+    }
     assert_eq!(downloads.pairs["films"].check, deadline);
     assert!(!downloads.has_slot());
     let mut view = owner.glance(profile)?;
