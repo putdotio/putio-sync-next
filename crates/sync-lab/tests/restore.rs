@@ -198,6 +198,90 @@ fn restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards() -> io::
 }
 
 #[test]
+fn a_reviewed_restore_cannot_expand_to_a_folder_or_follow_a_stale_row() -> io::Result<()> {
+    let (mut show, mut episode, mut sibling) = (0, 0, 0);
+    let case = Case::new(1, |library, root| {
+        show = library.folder(root, "Show");
+        episode = library.file(show, "one.mkv", 512);
+        sibling = library.file(show, "two.mkv", 512);
+    })?;
+    let daemon = case.start()?;
+    daemon.pair("films", &case.local, case.remote)?;
+    case.wait(&case.listed(&[episode, sibling])?)?;
+    until("waiting for both receipts", || {
+        let folders = daemon.call(Command::Snapshot)?.folders.unwrap();
+        Ok(folders.pairs[0].state == Some(sync_client::State::UpToDate))
+    })?;
+    fs::remove_dir_all(case.local.join("Show"))?;
+    look_again(&daemon)?;
+    case.sent();
+    let review = |daemon: &Daemon| -> io::Result<String> {
+        let snapshot = daemon.call(Command::Plan {
+            account: ACCOUNT,
+            name: "films".into(),
+        })?;
+        let plan = snapshot.folders.unwrap().plan.unwrap();
+        assert!(
+            plan.items
+                .iter()
+                .any(|row| row.remote == Some(episode) && row.action == Action::Deleted)
+        );
+        Ok(plan.token)
+    };
+    let request = |token, remote| Command::RestoreFile {
+        account: ACCOUNT,
+        name: "films".into(),
+        remote,
+        token,
+    };
+    let expired = review(&daemon)?;
+    daemon.kill()?;
+    let daemon = case.start()?;
+    assert!(daemon.call(request(expired, episode)).is_err());
+    let old = review(&daemon)?;
+    review(&daemon)?;
+    assert!(daemon.call(request(old, episode)).is_err());
+    assert!(daemon.call(request(review(&daemon)?, show)).is_err());
+    let wrong_account = Command::RestoreFile {
+        account: ACCOUNT + 1,
+        name: "films".into(),
+        remote: episode,
+        token: review(&daemon)?,
+    };
+    assert!(daemon.call(wrong_account).is_err());
+    let before_edit = review(&daemon)?;
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    daemon.call(Command::SetLimit { revision, kib: 512 })?;
+    assert!(daemon.call(request(before_edit, episode)).is_err());
+    let before_rename = review(&daemon)?;
+    case.lab
+        .cloud
+        .library(|library| library.rename(episode, "renamed.mkv"))?;
+    assert!(daemon.call(request(before_rename, episode)).is_err());
+    assert!(!case.local.join("Show").try_exists()?);
+    assert!(case.sent().is_empty());
+
+    let token = review(&daemon)?;
+    daemon.call(request(token.clone(), episode))?;
+    assert!(daemon.call(request(token, sibling)).is_err());
+    case.wait(&case.listed(&[episode])?)?;
+    assert_eq!(deleted(&daemon)?, [sibling]);
+    assert_eq!(case.sent().len(), 1);
+    Ok(())
+}
+
+// The final rename is visible before the daemon commits its receipt.
+fn wait_for_receipts(daemon: &Daemon) -> io::Result<()> {
+    until("waiting for the last download receipt", || {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        Ok(folders.is_some_and(|folders| {
+            let pair = &folders.pairs[0];
+            pair.downloads.is_none() && pair.state == Some(sync_client::State::UpToDate)
+        }))
+    })
+}
+
+#[test]
 fn many_deleted_files_are_listed_in_pages_and_restored_together() -> io::Result<()> {
     const COUNT: u64 = 300;
     let long = "long name ".repeat(20);
@@ -226,15 +310,7 @@ fn many_deleted_files_are_listed_in_pages_and_restored_together() -> io::Result<
     let step = |name: &str, start: Instant| println!("{name}: {:?}", start.elapsed());
     let start = Instant::now();
     case.wait(&all)?;
-    // The final rename is visible before the daemon commits its receipt.
-    // Delete only files the daemon has acknowledged as installed.
-    until("waiting for the last download receipt", || {
-        let folders = daemon.call(Command::Snapshot)?.folders;
-        Ok(folders.is_some_and(|folders| {
-            let pair = &folders.pairs[0];
-            pair.downloads.is_none() && pair.state == Some(sync_client::State::UpToDate)
-        }))
-    })?;
+    wait_for_receipts(&daemon)?;
     step("downloaded", start);
     for path in all.keys() {
         fs::remove_file(case.local.join(path))?;
@@ -254,6 +330,39 @@ fn many_deleted_files_are_listed_in_pages_and_restored_together() -> io::Result<
     let plan = plan.expect("a plan");
     assert_eq!(plan.total, 0);
     assert!(plan.next.is_some() && plan.items.len() < ids.len());
+
+    let more = || Command::More {
+        token: plan.token.clone(),
+        after: plan.next.unwrap(),
+    };
+    let reply = daemon.call(more())?;
+    let second = reply.folders.and_then(|folders| folders.plan).unwrap();
+    assert_eq!(second.token, plan.token);
+    let file = second
+        .items
+        .iter()
+        .find(|item| item.action == Action::Deleted)
+        .expect("a deleted file on the second page");
+    let remote = file.remote.expect("a file ID");
+    assert!(!plan.items.iter().any(|item| item.remote == Some(remote)));
+    let expected = case.listed(&[remote])?;
+    assert!(expected.contains_key(&file.path));
+    case.sent();
+    daemon.call(Command::RestoreFile {
+        account: ACCOUNT,
+        name: "films".into(),
+        remote,
+        token: plan.token.clone(),
+    })?;
+    let expired = daemon.call(more()).unwrap_err();
+    assert!(expired.to_string().contains("Run the command again."));
+    case.wait(&expected)?;
+    wait_for_receipts(&daemon)?;
+    assert_eq!(files(&case.local)?, expected);
+    assert_eq!(case.sent().len(), 1);
+
+    fs::remove_file(case.local.join(&file.path))?;
+    look_again(&daemon)?;
     assert_eq!(deleted(&daemon)?.len(), ids.len());
 
     let start = Instant::now();

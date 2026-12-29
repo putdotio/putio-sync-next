@@ -499,14 +499,16 @@ fn serve(
                 })
                 .map_err(|error| error.to_string());
             let planned = match &command {
-                Command::Plan { name, .. } | Command::RestoreDeleted { name, .. } => {
-                    Some(name.clone())
-                }
+                Command::Plan { name, .. }
+                | Command::RestoreDeleted { name, .. }
+                | Command::RestoreFile { name, .. } => Some(name.clone()),
                 _ => None,
             };
             let again = match &command {
                 Command::Retry { name, .. } => Some((name.clone(), true)),
-                Command::RestoreDeleted { name, .. } => Some((name.clone(), false)),
+                Command::RestoreDeleted { name, .. } | Command::RestoreFile { name, .. } => {
+                    Some((name.clone(), false))
+                }
                 _ => None,
             };
             if !fetches.is_on() && matches!(command, Command::Snapshot) {
@@ -1143,7 +1145,7 @@ fn handle(
     #[cfg(feature = "fixture")]
     let replica = if matches!(
         command,
-        Command::Plan { .. } | Command::RestoreDeleted { .. }
+        Command::Plan { .. } | Command::RestoreDeleted { .. } | Command::RestoreFile { .. }
     ) && root.join("replica.json").try_exists()?
     {
         Some(recovery::source(root)?)
@@ -1287,6 +1289,22 @@ fn handle(
         Command::Retry { account, name } => {
             profile.retry_downloads(account, &name)?;
             None
+        }
+        Command::RestoreFile {
+            account,
+            name,
+            remote,
+            token,
+        } => {
+            let catalog = require()?;
+            #[cfg(feature = "fixture")]
+            let catalog = replica.as_ref().map_or(catalog, |source| &source.catalog);
+            folders::check_account(catalog, account)?;
+            // Prepare the acknowledgement before committing the wish. A failed
+            // status read afterwards must not hide acceptance or skip the wakeup.
+            let reply = glance(profile, Some(catalog), None, None)?;
+            profile.restore_file(catalog, &name, remote, &token)?;
+            return Ok(reply);
         }
         Command::RestoreDeleted {
             account,
