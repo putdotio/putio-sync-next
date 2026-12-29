@@ -600,6 +600,7 @@ impl Owner {
                 | Command::More { .. }
                 | Command::Retry { .. }
                 | Command::RestoreDeleted { .. }
+                | Command::RestoreFile { .. }
         ) {
             // These go on with the settings in use.
             let _ = profile.refresh();
@@ -710,6 +711,7 @@ impl Owner {
             | Command::Pause { account, .. }
             | Command::Retry { account, .. }
             | Command::RestoreDeleted { account, .. }
+            | Command::RestoreFile { account, .. }
                 if *account != active()? =>
             {
                 return Err(super::changed());
@@ -721,7 +723,9 @@ impl Owner {
             | Command::End
             | Command::Start
             | Command::Retry { .. } => command,
-            Command::Plan { account, name } | Command::RestoreDeleted { account, name, .. } => {
+            Command::Plan { account, name }
+            | Command::RestoreDeleted { account, name, .. }
+            | Command::RestoreFile { account, name, .. } => {
                 let root = profile.plan_root(*account, name)?;
                 refresh = Some((
                     *account,
@@ -776,8 +780,9 @@ impl Owner {
             let catalog = match self.scan(account, &roots, scope).await {
                 Ok(catalog) => catalog,
                 Err(mut error) => {
-                    if let Command::Plan { name, .. } | Command::RestoreDeleted { name, .. } =
-                        &command
+                    if let Command::Plan { name, .. }
+                    | Command::RestoreDeleted { name, .. }
+                    | Command::RestoreFile { name, .. } = &command
                         && let Some(id) = lost(&error)
                     {
                         let known = self.listing.catalog();

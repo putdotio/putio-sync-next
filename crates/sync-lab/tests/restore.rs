@@ -198,6 +198,79 @@ fn restored_files_arrive_once_after_a_kill_and_stay_deleted_afterwards() -> io::
 }
 
 #[test]
+fn a_reviewed_restore_cannot_expand_to_a_folder_or_follow_a_stale_row() -> io::Result<()> {
+    let (mut show, mut episode, mut sibling) = (0, 0, 0);
+    let case = Case::new(1, |library, root| {
+        show = library.folder(root, "Show");
+        episode = library.file(show, "one.mkv", 512);
+        sibling = library.file(show, "two.mkv", 512);
+    })?;
+    let daemon = case.start()?;
+    daemon.pair("films", &case.local, case.remote)?;
+    case.wait(&case.listed(&[episode, sibling])?)?;
+    until("waiting for both receipts", || {
+        let folders = daemon.call(Command::Snapshot)?.folders.unwrap();
+        Ok(folders.pairs[0].state == Some(sync_client::State::UpToDate))
+    })?;
+    fs::remove_dir_all(case.local.join("Show"))?;
+    look_again(&daemon)?;
+    case.sent();
+    let review = |daemon: &Daemon| -> io::Result<String> {
+        let snapshot = daemon.call(Command::Plan {
+            account: ACCOUNT,
+            name: "films".into(),
+        })?;
+        let plan = snapshot.folders.unwrap().plan.unwrap();
+        assert!(
+            plan.items
+                .iter()
+                .any(|row| row.remote == Some(episode) && row.action == Action::Deleted)
+        );
+        Ok(plan.token)
+    };
+    let request = |token, remote| Command::RestoreFile {
+        account: ACCOUNT,
+        name: "films".into(),
+        remote,
+        token,
+    };
+    let expired = review(&daemon)?;
+    daemon.kill()?;
+    let daemon = case.start()?;
+    assert!(daemon.call(request(expired, episode)).is_err());
+    let old = review(&daemon)?;
+    review(&daemon)?;
+    assert!(daemon.call(request(old, episode)).is_err());
+    assert!(daemon.call(request(review(&daemon)?, show)).is_err());
+    let wrong_account = Command::RestoreFile {
+        account: ACCOUNT + 1,
+        name: "films".into(),
+        remote: episode,
+        token: review(&daemon)?,
+    };
+    assert!(daemon.call(wrong_account).is_err());
+    let before_edit = review(&daemon)?;
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    daemon.call(Command::SetLimit { revision, kib: 512 })?;
+    assert!(daemon.call(request(before_edit, episode)).is_err());
+    let before_rename = review(&daemon)?;
+    case.lab
+        .cloud
+        .library(|library| library.rename(episode, "renamed.mkv"))?;
+    assert!(daemon.call(request(before_rename, episode)).is_err());
+    assert!(!case.local.join("Show").try_exists()?);
+    assert!(case.sent().is_empty());
+
+    let token = review(&daemon)?;
+    daemon.call(request(token.clone(), episode))?;
+    assert!(daemon.call(request(token, sibling)).is_err());
+    case.wait(&case.listed(&[episode])?)?;
+    assert_eq!(deleted(&daemon)?, [sibling]);
+    assert_eq!(case.sent().len(), 1);
+    Ok(())
+}
+
+#[test]
 fn many_deleted_files_are_listed_in_pages_and_restored_together() -> io::Result<()> {
     const COUNT: u64 = 300;
     let long = "long name ".repeat(20);

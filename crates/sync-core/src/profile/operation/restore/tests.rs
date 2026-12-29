@@ -135,7 +135,8 @@ fn a_file_selection_skips_the_folder_and_its_other_deleted_files() -> io::Result
     let token = pair.restore_token()?;
     pair.refuse_file(SHOW, &token);
     pair.refuse_file(5, &token);
-    pair.profile.restore_file(&pair.catalog, "films", 2, &token)?;
+    pair.profile
+        .restore_file(&pair.catalog, "films", 2, &token)?;
     assert!(pair.profile.planned(&token).is_none());
     pair.arrives(2, b"one")?;
     assert_eq!(pair.read("Show/01.mkv"), Some(b"one".to_vec()));
@@ -198,7 +199,8 @@ fn a_cancelled_update_needs_a_new_selection_after_local_deletion() -> io::Result
             pair.refuse_file(5, &token);
             token = pair.restore_token()?;
         }
-        pair.profile.restore_file(&pair.catalog, "films", 5, &token)?;
+        pair.profile
+            .restore_file(&pair.catalog, "films", 5, &token)?;
         pair.survey()?;
         pair.arrives(5, b"newer")?;
         assert_eq!(pair.read("04.mkv"), Some(b"newer".to_vec()));
