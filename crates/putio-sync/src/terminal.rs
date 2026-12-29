@@ -739,6 +739,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         problems: 0,
         folders: Some(sync_client::Folders {
             activity: vec![sync_client::ActivityFile {
+                cancel: None,
                 pair: "films".into(),
                 path: "movie.mkv".into(),
                 state: sync_client::ActivityState::Downloading {

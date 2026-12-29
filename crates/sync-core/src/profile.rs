@@ -1158,6 +1158,18 @@ impl Profile {
             .ok_or_else(|| io::Error::other("A synchronous scan did not finish."))
     }
 
+    fn available_settings(&self, catalog: &Catalog, name: &str) -> io::Result<Settings> {
+        let (settings, statuses) = self.folder_status(catalog)?;
+        let status = statuses
+            .into_iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
+        if let Some(reason) = status.unavailable {
+            return Err(reason);
+        }
+        Ok(settings)
+    }
+
     fn poll_with(
         &self,
         catalog: &Catalog,
@@ -1172,14 +1184,7 @@ impl Profile {
         {
             return Ok(None);
         }
-        let (settings, statuses) = self.folder_status(catalog)?;
-        let status = statuses
-            .into_iter()
-            .find(|s| s.name == name)
-            .ok_or_else(|| io::Error::other("Choose a configured folder pair."))?;
-        if let Some(reason) = status.unavailable {
-            return Err(reason);
-        }
+        let settings = self.available_settings(catalog, name)?;
         let items = self.bindings.plan(
             &self.root,
             catalog,

@@ -633,8 +633,12 @@ impl Operation {
         }
         NameMap::new(self.directory.clone())?.promote(self.mapping.clone())?;
         if let Some(folder) = &self.subfolder {
-            let (saved, _): (Subfolder, Vec<u8>) = serde_json::from_slice(&self.identity)?;
+            let (saved, identity): (Subfolder, Vec<u8>) = serde_json::from_slice(&self.identity)?;
             if saved != *folder
+                || (identity.is_empty()
+                    && !(self.automatic()
+                        && self.outcome == Outcome::Cancelled
+                        && matches!(self.change, Change::Create)))
                 || folder.path.as_os_str().is_empty()
                 || folder.root == self.directory.parent
                 || folder
@@ -1102,6 +1106,28 @@ impl Profile {
         download: Download,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Operation> {
+        let (mut op, dir) = self.planned_download(source, pair, remote, request, download)?;
+        self.check_download_overlap(&op)?;
+        let key = (op.pair_key()?, remote);
+        let scratch = self.prepare_scratch(&mut op, &dir)?;
+        self.check_space(&op, &scratch, 0)?;
+        self.journal.insert(&op)?;
+        if !op.automatic() {
+            self.reads.end_sweep(op.directory.account, pair);
+        }
+        self.running.forget_attempts(&key);
+        observe(Boundary::Intent)?;
+        Ok(op)
+    }
+
+    fn planned_download(
+        &self,
+        source: &Source,
+        pair: &str,
+        remote: u64,
+        request: &str,
+        download: Download,
+    ) -> io::Result<(Operation, File)> {
         let alone = download == Download::Rescan;
         let poll = self.poll_file(&source.catalog, pair, Some(remote), (alone, !alone))?;
         let content = source.catalog.version(remote).ok_or_else(stale)?;
@@ -1139,22 +1165,12 @@ impl Profile {
             upload: None,
             retry: None,
         };
-        let key = (op.pair_key()?, remote);
         if op.automatic() {
-            (op.lost, op.retry) = self.running.attempts(&key, content);
+            (op.lost, op.retry) = self.running.attempts(&(op.pair_key()?, remote), content);
         }
         op.validate(request)?;
         op.original(&self.seen, &poll)?;
-        self.check_download_overlap(&op)?;
-        let scratch = self.prepare_scratch(&mut op, &poll.dir)?;
-        self.check_space(&op, &scratch, 0)?;
-        self.journal.insert(&op)?;
-        if !op.automatic() {
-            self.reads.end_sweep(op.directory.account, pair);
-        }
-        self.running.forget_attempts(&key);
-        observe(Boundary::Intent)?;
-        Ok(op)
+        Ok((op, poll.dir))
     }
 
     pub fn operation(&self, account: u64, id: &str) -> io::Result<Operation> {
@@ -1403,7 +1419,13 @@ impl Profile {
             let other = self.journal.get(id)?.ok_or_else(stale)?;
             let shared = || {
                 let names = other.resources();
-                let together = op.directory == other.directory && op.identity == other.identity;
+                // A pending request still holds the name if its folder disappears
+                // or another directory takes its place before cancellation.
+                let together = if op.outcome == Outcome::Cancelled {
+                    op.place() == other.place()
+                } else {
+                    op.directory == other.directory && op.identity == other.identity
+                };
                 op.mapping.id == other.mapping.id
                     || (together && op.resources().iter().any(|name| names.contains(name)))
             };
