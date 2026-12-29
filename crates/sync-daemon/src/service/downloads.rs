@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
-use sync_client::{Problem, Reason};
+use sync_client::{ActivityFile, ActivityState, Problem, Reason};
 use sync_core::folders::{
     self, Tally, closed_folder, destination_was_missing, is_waiting, local_excess, root_was_missing,
 };
@@ -31,6 +31,7 @@ const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
 const SHORT: Duration = Duration::from_secs(60);
 /// The highest limit that the settings accept.
 const FULL: u32 = 1_048_576;
+const ACTIVITY_LIMIT: usize = 20;
 
 /// When the service downloads.
 #[derive(Clone, Copy, Debug)]
@@ -423,9 +424,15 @@ impl Pair {
     }
 
     /// The version that put.io lists is here now.
-    fn arrived(&mut self, file: u64) {
-        if let Some(tally) = &mut self.tally {
-            tally.missing.remove(&file);
+    fn arrived(&mut self, file: u64, name: &str, recent: &mut VecDeque<ActivityFile>) {
+        if let Some(path) = self.tally.as_mut().and_then(|t| t.missing.remove(&file)) {
+            recent.retain(|row| row.pair != name || row.path != path);
+            recent.push_front(ActivityFile {
+                pair: name.to_owned(),
+                path,
+                state: ActivityState::Downloaded,
+            });
+            recent.truncate(ACTIVITY_LIMIT);
         }
     }
 
@@ -533,6 +540,7 @@ pub(super) struct Downloads {
     #[cfg(test)]
     before_fetch: Option<Box<dyn FnOnce() + Send>>,
     running: HashMap<Id, Worker>,
+    recent: VecDeque<ActivityFile>,
     ended: VecDeque<Result<(Id, Fetched), JoinError>>,
     pub(super) offline: Backoff,
     /// Checks wait until downloads had as much time as the last check.
@@ -563,6 +571,7 @@ impl Downloads {
             #[cfg(test)]
             before_fetch: None,
             running: HashMap::new(),
+            recent: VecDeque::new(),
             ended: VecDeque::new(),
             offline: Backoff::default(),
             quiet: Instant::now(),
@@ -591,6 +600,90 @@ impl Downloads {
         self.current.filter(|(current, _)| *current == account)?;
         let pair = self.pairs.get(&shown.name);
         pair.filter(|pair| pair.is_shown(shown))
+    }
+
+    pub(super) fn activity(
+        &self,
+        profile: &Profile,
+        folders: &sync_client::Folders,
+    ) -> Vec<ActivityFile> {
+        let pairs = folders
+            .pairs
+            .iter()
+            .filter(|shown| !shown.paused && shown.unavailable.is_none())
+            .filter_map(|shown| {
+                let pair = self.pair(folders.account, shown)?;
+                let source = pair.source.as_ref()?;
+                (source.catalog.account() == folders.account).then_some((
+                    shown.name.as_str(),
+                    pair,
+                    source,
+                ))
+            });
+        let mut rows = Vec::new();
+        for (name, pair, _) in pairs.clone() {
+            let Some(tally) = &pair.tally else { continue };
+            for worker in self.running.values() {
+                if worker.pair != name
+                    || !pair.connects(&worker.settings)
+                    || *worker.cancel.borrow()
+                {
+                    continue;
+                }
+                let Some(path) = tally.missing.get(&worker.file) else {
+                    continue;
+                };
+                rows.push(ActivityFile {
+                    pair: name.to_owned(),
+                    path: path.clone(),
+                    state: ActivityState::Downloading {
+                        received: worker.received.load(Ordering::Relaxed).min(worker.total),
+                        total: worker.total,
+                    },
+                });
+            }
+        }
+        rows.sort_by(|a, b| (&a.pair, &a.path).cmp(&(&b.pair, &b.path)));
+        rows.truncate(ACTIVITY_LIMIT);
+        for (name, pair, source) in pairs.clone() {
+            let Some(tally) = &pair.tally else { continue };
+            for next in pair.next.iter().take(ACTIVITY_LIMIT) {
+                if rows.len() == ACTIVITY_LIMIT {
+                    return rows;
+                }
+                // Only fresh downloads get their size from the catalog alone.
+                // A resume would inspect the staged file.
+                let Next::Download(id) = next else { continue };
+                let Some(path) = tally.missing.get(id) else {
+                    continue;
+                };
+                if pair.held.contains_key(next)
+                    || rows.iter().any(|row| row.pair == name && row.path == *path)
+                {
+                    continue;
+                }
+                if let Ok(total) = profile.missing_bytes(source, next) {
+                    rows.push(ActivityFile {
+                        pair: name.to_owned(),
+                        path: path.clone(),
+                        state: ActivityState::Waiting { total },
+                    });
+                }
+            }
+        }
+        for row in &self.recent {
+            if rows.len() == ACTIVITY_LIMIT {
+                break;
+            }
+            if pairs.clone().any(|(name, ..)| name == row.pair)
+                && !rows
+                    .iter()
+                    .any(|other| other.pair == row.pair && other.path == row.path)
+            {
+                rows.push(row.clone());
+            }
+        }
+        rows
     }
 
     pub(super) fn progress(&self, name: &str, pair: &Pair) -> sync_client::Downloads {
@@ -997,6 +1090,7 @@ impl Downloads {
     fn pause(&mut self) {
         self.cancel(|_| true);
         self.pairs.clear();
+        self.recent.clear();
         self.current = None;
         self.retry_orphans = false;
         self.route = None;
@@ -1020,6 +1114,7 @@ impl Downloads {
             return Ok(());
         }
         let wanted = profile.download_pairs(account)?;
+        self.recent.clear();
         self.pace.set(profile.current()?.1);
         let mut old = std::mem::take(&mut self.pairs);
         for (name, mut settings) in wanted {
@@ -1255,7 +1350,7 @@ impl Downloads {
                     Next::Download(_) => None,
                 };
                 if let Some(op) = done {
-                    pair.arrived(op.mapping.id);
+                    pair.arrived(op.mapping.id, &name, &mut self.recent);
                 }
                 pair.later.remove(&key);
             }
@@ -1326,7 +1421,7 @@ impl Downloads {
                 pair.undone();
                 pair.later.remove(&next);
                 pair.aside.remove(&next);
-                pair.arrived(worker.file);
+                pair.arrived(worker.file, &worker.pair, &mut self.recent);
             }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
                 self.offline.fail(SHORT);
@@ -1772,6 +1867,30 @@ fn a_long_connection_ends_then_returns() {
     pair.check = back;
     pair.schedule(back, schedule.every, true);
     assert_eq!(pair.next_check(start), back);
+}
+
+#[test]
+fn recent_activity_keeps_only_the_latest_arrival_per_path_until_pause() {
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    let mut pair = Pair::new(films());
+    pair.tally = Some(Tally::default());
+    for id in 0..=ACTIVITY_LIMIT as u64 {
+        for _ in 0..2 {
+            pair.tally
+                .as_mut()
+                .unwrap()
+                .missing
+                .insert(id, format!("dir/{id}").into());
+            pair.arrived(id, "films", &mut downloads.recent);
+        }
+    }
+    assert_eq!(downloads.recent.len(), ACTIVITY_LIMIT);
+    assert_eq!(
+        downloads.recent.back().unwrap().path,
+        PathBuf::from("dir/1")
+    );
+    downloads.pause();
+    assert!(downloads.recent.is_empty());
 }
 
 #[test]
@@ -2429,6 +2548,22 @@ pub(super) fn exercise_pairs(
         })?;
         downloads.settle(&mut profile, ended.unwrap())?;
     }
+    let mut view = super::glance(&profile, Some(&source.catalog), None, None)?;
+    view.account = Some(7);
+    downloads.show(&profile, &mut view);
+    let rows = view.folders.unwrap().activity;
+    if moving {
+        assert_eq!(
+            rows,
+            [ActivityFile {
+                pair: "shows".into(),
+                path: "first".into(),
+                state: ActivityState::Downloaded,
+            }]
+        );
+    } else {
+        assert!(rows.is_empty());
+    }
     for (name, pair) in &mut downloads.pairs {
         if moving && name == "shows" {
             assert!(base.join(name).join("first").exists());
@@ -2545,6 +2680,29 @@ pub(super) fn exercise_queued_download(
     assert!(downloads.compare_next(owner, before, profile, 7, runtime)?);
     assert_eq!(downloads.pairs["films"].check, deadline);
     assert!(!downloads.has_slot());
+    let mut view = owner.glance(profile)?;
+    downloads.show(profile, &mut view);
+    assert_eq!(
+        view.folders.as_ref().unwrap().activity,
+        [
+            ActivityFile {
+                pair: "films".into(),
+                path: "first".into(),
+                state: ActivityState::Downloading {
+                    received: 0,
+                    total: 0
+                },
+            },
+            ActivityFile {
+                pair: "films".into(),
+                path: "second".into(),
+                state: ActivityState::Waiting { total: 0 },
+            },
+        ]
+    );
+    view.account = Some(8);
+    downloads.show(profile, &mut view);
+    assert!(view.folders.unwrap().activity.is_empty());
     let request = downloads.running.values().next().unwrap().request.clone();
     let pair = downloads.pairs.get_mut("films").unwrap();
     assert_eq!(pair.next.len(), 1);

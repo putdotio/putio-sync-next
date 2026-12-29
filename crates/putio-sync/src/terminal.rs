@@ -737,6 +737,7 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
+            activity: Vec::new(),
             account: 7,
             choices: Vec::new(),
             next: None,
@@ -832,6 +833,7 @@ fn a_plan_lists_deleted_files_apart_from_its_changes() {
             notice: None,
             problems: 0,
             folders: Some(sync_client::Folders {
+                activity: Vec::new(),
                 account: 7,
                 choices: Vec::new(),
                 next: None,
@@ -942,6 +944,7 @@ fn names_cannot_change_the_terminal_and_stay_readable() {
         notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
+            activity: Vec::new(),
             account: 7,
             choices: vec![(5, name.clone().into())],
             next: None,

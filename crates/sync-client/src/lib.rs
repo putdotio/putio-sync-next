@@ -215,6 +215,9 @@ pub struct Snapshot {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Folders {
     pub account: u64,
+    /// A sample of scheduled downloads, followed by recent completions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<ActivityFile>,
     pub choices: Vec<(u64, PathBuf)>,
     pub next: Option<(u64, u64)>,
     pub exclude: Vec<String>,
@@ -222,6 +225,41 @@ pub struct Folders {
     pub preview: Option<Preview>,
     pub plan: Option<Plan>,
     pub problems: Option<Problems>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ActivityFile {
+    pub pair: String,
+    /// Relative to the local folder of this pair.
+    pub path: PathBuf,
+    pub state: ActivityState,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ActivityState {
+    Downloading { received: u64, total: u64 },
+    Waiting { total: u64 },
+    Downloaded,
+}
+
+#[test]
+fn activity_is_optional_on_the_wire() {
+    let old = serde_json::json!({
+        "account": 7, "choices": [], "next": null, "exclude": [], "pairs": [],
+        "preview": null, "plan": null, "problems": null
+    });
+    let mut folders: Folders = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&folders).unwrap(), old);
+    folders.activity.push(ActivityFile {
+        pair: "films".into(),
+        path: "new/film".into(),
+        state: ActivityState::Downloading {
+            received: 1,
+            total: 2,
+        },
+    });
+    let value = serde_json::to_value(&folders).unwrap();
+    assert_eq!(serde_json::from_value::<Folders>(value).unwrap(), folders);
 }
 
 /// One page of the list of problems, as it was when the client asked for it.
