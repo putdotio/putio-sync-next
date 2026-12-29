@@ -9,14 +9,18 @@ use sync_lab::installed::wait;
 use sync_lab::{Lab, Library};
 
 #[test]
-#[ignore = "requires SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
+    assert!(env::var("XAUTHORITY").is_ok_and(|path| path.contains("/xvfb-run.")));
     let view = PathBuf::from(env::var_os("SYNC_LAB_ACTIVITY").expect("set SYNC_LAB_ACTIVITY"));
     assert!(view.is_absolute(), "SYNC_LAB_ACTIVITY must be absolute");
     let name = format!("Reef-{}", std::process::id());
     let mut library = Library::new(364);
     let remote = library.folder(0, "Dive footage");
     let file = library.file(remote, "coral.mkv", 1_000_000);
+    library.file(remote, "coral.srt", 48_000);
+    library.file(remote, "reef.mkv", 640_000);
+    library.file(remote, "reef.srt", 31_000);
     let expected = library.bytes(file)?;
     let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
     lab.downloads = Some((1, Duration::from_secs(3600)));
@@ -72,6 +76,17 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
         for value in [name.as_str(), label] {
             assert!(text.contains(value), "{label}: missing {value} in {text}");
         }
+        if wanted != State::Paused {
+            for file in ["coral.mkv", "coral.srt", "reef.mkv", "reef.srt"] {
+                assert!(text.contains(file), "{label}: missing {file} in {text}");
+            }
+            let action = if wanted == State::Downloading {
+                "Waiting to download"
+            } else {
+                "Downloaded"
+            };
+            assert!(text.contains(action), "{label}: missing {action} in {text}");
+        }
         assert!(fs::read(snap)?.starts_with(b"\x89PNG\r\n\x1a\n"));
         Ok(())
     };
@@ -81,6 +96,61 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
     render(State::Paused, "Paused")?;
     cli("resume")?;
     render(State::Downloading, "Downloading")?;
+
+    // Keep one real window open through changes from both clients.
+    let mut window = Process::new(&view)
+        .env("SYNC_ACTIVITY_PROFILE", lab.profile())
+        .spawn()?;
+    let pid = window.id().to_string();
+    let found = Process::new("timeout")
+        .args([
+            "15",
+            "xdotool",
+            "search",
+            "--sync",
+            "--onlyvisible",
+            "--pid",
+            &pid,
+        ])
+        .output()?;
+    assert!(found.status.success(), "{found:?}");
+    let id = String::from_utf8(found.stdout).unwrap();
+    let title = |label: &str| -> io::Result<()> {
+        let expected = format!("put.io Sync · {label}");
+        eprintln!("waiting for {expected}");
+        wait(&expected, || {
+            let output = Process::new("xdotool")
+                .args(["getwindowname", id.trim()])
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            Ok(String::from_utf8_lossy(&output.stdout).trim() == expected)
+        })
+    };
+    let keys = |keys: &[&str]| -> io::Result<()> {
+        assert!(
+            Process::new("xdotool")
+                .args(["windowfocus", "--sync", id.trim(), "key"])
+                .args(keys)
+                .status()?
+                .success()
+        );
+        Ok(())
+    };
+    title("Downloading")?;
+    keys(&["Tab", "Tab", "Tab", "Tab", "Return"])?;
+    title("Paused")?;
+    assert_eq!(state()?, Some(State::Paused));
+    keys(&["Return"])?;
+    title("Downloading")?;
+    assert_eq!(state()?, Some(State::Downloading));
+    cli("pause")?;
+    title("Paused")?;
+    cli("resume")?;
+    title("Downloading")?;
+    keys(&["ctrl+q"])?;
+    wait("Quit Desktop", || Ok(window.try_wait()?.is_some()))?;
+    assert!(window.wait()?.success());
+    assert_eq!(state()?, Some(State::Downloading));
     lab.cloud.release();
     render(State::UpToDate, "Up to date")?;
     assert!(fs::read(local.join("coral.mkv"))? == expected);

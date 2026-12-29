@@ -4,6 +4,34 @@ Use this external consumer for [#11](https://github.com/putdotio/putio-sync-next
 Keep its build, lockfile and test fixtures separate from the Sync workspace.
 The status window shows fixed data. It never contacts the daemon or starts a transfer.
 
+## Follow a running Sync service
+
+On Linux or macOS, the separate `activity` example connects to an existing service.
+Use a disposable profile with a download pair. From this directory, run:
+
+```sh
+SYNC_ACTIVITY_PROFILE=/absolute/path/to/test-profile cargo run --frozen --example activity
+```
+
+Activity refreshes once a second. The service shares up to 20 active, queued and
+recently downloaded files across all pairs. A queued resume appears once it starts.
+Use **Next Folder** to change pairs. Pause and Resume change the selected folder pair
+for every client. Closing the window leaves the service running. This example has
+no default profile and never launches the service. Headless renders take one snapshot.
+
+On Linux, install the dependencies below including Xvfb and xdotool. Fetch both
+workspaces with `cargo fetch --locked` from their respective roots. From the
+repository root, run the offline test with a temporary profile and local server:
+
+```sh
+cargo build --frozen --manifest-path testing/environments/rune/Cargo.toml --example activity
+SYNC_LAB_ACTIVITY="$PWD/testing/environments/rune/target/debug/examples/activity" \
+  xvfb-run -a cargo test --frozen -p sync-lab --test desktop_activity -- --ignored
+```
+
+The test checks rendered snapshots and drives the open window by keyboard. It
+pauses and resumes from both clients, quits Activity and checks the completed file.
+
 ## Try the download-only preview
 
 The [preview](examples/preview.rs) for [#364](https://github.com/putdotio/putio-sync-next/issues/364)

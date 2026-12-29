@@ -11,6 +11,9 @@ publish = false
 rune = { git = "https://github.com/anomalyco/rune", rev = "966489f0d58087b2ae6b415f23ec2662a6bbf7c6", features = ["native-file-dialog", "tooling"] }
 url = "2"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+sync-client = { path = "../../../crates/sync-client" }
+
 [target.'cfg(windows)'.dependencies]
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "966489f0d58087b2ae6b415f23ec2662a6bbf7c6", default-features = false, features = ["win-install"] }
 

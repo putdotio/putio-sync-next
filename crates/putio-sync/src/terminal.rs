@@ -110,6 +110,7 @@ fn kept(shown: &Snapshot, mut current: Snapshot) -> Option<Snapshot> {
             folders.preview = None;
             folders.plan = None;
             folders.choices.clear();
+            folders.activity.clear();
             folders.next = None;
             for pair in &mut folders.pairs {
                 pair.downloads = None;
@@ -737,7 +738,14 @@ fn a_displayed_preview_stays_and_shows_current_progress() {
         notice: None,
         problems: 0,
         folders: Some(sync_client::Folders {
-            activity: Vec::new(),
+            activity: vec![sync_client::ActivityFile {
+                pair: "films".into(),
+                path: "movie.mkv".into(),
+                state: sync_client::ActivityState::Downloading {
+                    received,
+                    total: 10_485_760,
+                },
+            }],
             account: 7,
             choices: Vec::new(),
             next: None,
