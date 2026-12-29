@@ -6,6 +6,8 @@ use sync_client::{Command, Mode, Pair, Snapshot, State, call};
 
 #[path = "onboarding.rs"]
 mod onboarding;
+#[path = "restore.rs"]
+mod restore;
 #[path = "signin.rs"]
 mod signin;
 #[path = "transfer.rs"]
@@ -76,7 +78,8 @@ struct Update {
 }
 
 struct Window {
-    last_cancel: Option<Instant>,
+    recovery: restore::Recovery,
+    last_file_action: Option<Instant>,
     sampled: Option<Instant>,
     rates: transfer::Rates,
     reveal: Option<transfer::Reveal>,
@@ -94,7 +97,8 @@ struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
-            last_cancel: None,
+            recovery: restore::Recovery::default(),
+            last_file_action: None,
             sampled: None,
             rates: transfer::Rates::default(),
             reveal: None,
@@ -169,7 +173,8 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     else {
         return changed;
     };
-    if next == Activity::SignedOut && window.activity == next {
+    // A sign-out snapshot can precede the last folder read's reply.
+    if next == Activity::SignedOut && window.activity == next && !window.recovery.reading() {
         return window.link_update(reply, tx);
     }
     let interval = window
@@ -180,7 +185,13 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     rates.expire(sampled, now, |delay| tx.wake_after_key(RATE, delay));
     let changed = changed || window.rates != rates;
     window.rates = rates;
-    if reply.is_none() && next == window.activity {
+    if reply.is_none()
+        && next == window.activity
+        && !matches!(
+            window.recovery,
+            restore::Recovery::Checking { retries: 1.., .. }
+        )
+    {
         return changed;
     }
     window.index = match (&window.activity, &next) {
@@ -203,11 +214,17 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
                 p.name == selected.name && p.remote == selected.remote && p.local == selected.local
             });
             if index.is_none() || revision != updated {
+                window.recovery.invalidate();
+                if index.is_none() {
+                    window.filter = view::Filter::All;
+                }
                 window.reveal = None;
             }
             index.unwrap_or(0)
         }
         _ => {
+            window.recovery.invalidate();
+            window.filter = view::Filter::All;
             window.reveal = None;
             0
         }
@@ -224,22 +241,57 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     if window.activity == Activity::SignedOut {
         window.sign_in = signin::SignIn::Welcome;
     }
+    let periodic = reply.is_none();
     if let Some(result) = reply {
         window.pending = false;
-        if let Activity::Empty { account, revision } = next {
+        if matches!(window.recovery, restore::Recovery::Abandoned) {
+            window.recovery = restore::Recovery::Idle;
+        } else if let Activity::Empty { account, revision } = next {
             if matches!(window.activity, Activity::Empty { account: old, .. } if account == old) {
                 window.draft.receive(account, revision, result);
             }
+        } else if window.recovery.waiting() {
+            window.recovery_reply(&next, result);
         } else {
             window.failed = result.is_err();
         }
     }
+    if window.filter == view::Filter::Issues
+        && !window.pending
+        && let Activity::Folders { pairs, account, .. } = &next
+    {
+        let selected = &pairs[window.index];
+        if selected.unavailable.is_some() || selected.state == Some(State::Unavailable) {
+            window.recovery = restore::Recovery::Idle;
+        } else if periodic
+            && let restore::Recovery::Checking {
+                review,
+                retries: retries @ 1..,
+            } = window.recovery
+        {
+            window.load_files(*account, selected.name.clone(), review, retries - 1);
+        } else if matches!(window.recovery, restore::Recovery::Idle)
+            && selected.mode == Mode::Download
+        {
+            window.load_files(*account, selected.name.clone(), false, 5);
+        }
+    }
     let title = match &next {
         Activity::SignedOut => "Sign in",
-        Activity::Folders { pairs, .. } if pairs.len() == 1 => status(&pairs[0]),
+        Activity::Folders { pairs, .. } => window
+            .recovery
+            .title()
+            .filter(|_| window.filter == view::Filter::Issues)
+            .unwrap_or_else(|| {
+                if pairs.len() == 1 {
+                    status(&pairs[0])
+                } else {
+                    "Activity"
+                }
+            }),
         Activity::Stopped(_) => "Stopped",
         Activity::Empty { .. } => window.draft.title(),
-        _ => "Activity",
+        Activity::Message(_) => "Activity",
     };
     tx.set_title(format!("put.io Sync · {title}"));
     window.activity = next;
@@ -322,11 +374,10 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_stopped_service_can_still_have_an_unfinished_move() {
-        let snapshot = Snapshot {
-            stopped: true,
-            warning: Some(sync_client::MOVE_PENDING.into()),
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            stopped: false,
+            warning: None,
             cursor: 1,
             operation: None,
             account: None,
@@ -338,15 +389,23 @@ mod tests {
             problems: 0,
             folders: None,
             answer: None,
+        }
+    }
+
+    #[test]
+    fn a_stopped_service_can_still_have_an_unfinished_move() {
+        let snapshot = Snapshot {
+            stopped: true,
+            warning: Some(sync_client::MOVE_PENDING.into()),
+            ..snapshot()
         };
         assert!(
             matches!(activity(snapshot), Activity::Stopped(Some(w)) if w == sync_client::MOVE_PENDING)
         );
     }
 
-    #[test]
-    fn a_disconnected_folder_can_pause_but_cannot_resume() {
-        let mut pair = Pair {
+    fn films() -> Pair {
+        Pair {
             name: "Films".into(),
             local: "/media/Films".into(),
             remote: 2,
@@ -355,13 +414,64 @@ mod tests {
             download_limit_kib: None,
             exclude: vec![],
             paused: false,
-            unavailable: Some("Reconnect the drive".into()),
+            unavailable: None,
             waiting_for_open: false,
             too_large: false,
-            state: Some(State::Unavailable),
+            state: Some(State::UpToDate),
             files: None,
-            problems: 1,
+            problems: 0,
             downloads: None,
+        }
+    }
+
+    #[test]
+    fn a_confirmed_retry_clears_a_restore_warning_from_another_tab() {
+        let next = Activity::Folders {
+            account: 1,
+            revision: 1,
+            pairs: vec![films()],
+            files: vec![],
+            warning: None,
+        };
+        let (send, commands) = sync_channel(1);
+        let mut window = Window {
+            commands: Some(send),
+            recovery: restore::Recovery::Restoring,
+            filter: view::Filter::All,
+            ..Window::default()
+        };
+        window.recovery_reply(&next, Err(std::io::Error::other("expired")));
+        assert!(window.failed);
+        assert!(commands.try_recv().is_err());
+
+        window.filter = view::Filter::Issues;
+        window.recovery = restore::Recovery::Restoring;
+        window.recovery_reply(&next, Ok(snapshot()));
+        assert!(!window.failed);
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::Plan { account: 1, name }) if name == "Films")
+        );
+
+        let mut disconnected = next;
+        let Activity::Folders { pairs, .. } = &mut disconnected else {
+            unreachable!();
+        };
+        pairs[0].unavailable = Some("Reconnect the drive".into());
+        window.pending = false;
+        window.failed = true;
+        window.recovery = restore::Recovery::Restoring;
+        window.recovery_reply(&disconnected, Ok(snapshot()));
+        assert!(!window.failed);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_disconnected_folder_can_pause_but_cannot_resume() {
+        let mut pair = Pair {
+            unavailable: Some("Reconnect the drive".into()),
+            state: Some(State::Unavailable),
+            problems: 1,
+            ..films()
         };
         assert!(can_toggle(&pair));
         pair.paused = true;
