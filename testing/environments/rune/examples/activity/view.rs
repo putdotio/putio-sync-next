@@ -208,6 +208,13 @@ fn item(
         .child(el().w(16.0))
 }
 
+fn fraction(received: u64, total: u64) -> Option<f32> {
+    if total == 0 {
+        return None;
+    }
+    Some(received as f32 / total as f32)
+}
+
 fn file_row(t: &Palette, file: &ActivityFile) -> El {
     let extension = file
         .path
@@ -229,7 +236,7 @@ fn file_row(t: &Palette, file: &ActivityFile) -> El {
                 &name,
                 &amount,
                 "Downloading",
-                (total != 0).then(|| received as f32 / total as f32),
+                fraction(received, total),
             )
         }
         ActivityState::Waiting { total } => {
@@ -324,8 +331,7 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
         }
     }
     if !displayed && (s.filter == Filter::All || (s.filter == Filter::Progress && active)) {
-        let progress = (downloads.running > 0 && downloads.total > 0)
-            .then(|| downloads.received as f32 / downloads.total as f32);
+        let progress = fraction(downloads.received, downloads.total);
         let detail = if progress.is_some() {
             format!(
                 "{} of {}",
