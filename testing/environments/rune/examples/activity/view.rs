@@ -146,7 +146,7 @@ fn toolbar(s: &Window, t: &Palette, pair: &Pair, account: u64, revision: u64, si
                 (false, false) => "Resume Folder",
             }
         };
-        let ink = if s.pending {
+        let ink = if s.recovery.reading() {
             t.foreground.alpha(0.4)
         } else {
             t.foreground
@@ -167,7 +167,8 @@ fn toolbar(s: &Window, t: &Palette, pair: &Pair, account: u64, revision: u64, si
                     w.failed = !w.pending;
                 }
             })
-            .disabled(s.pending)
+            // Disabling during Save drops keyboard focus before Resume.
+            .disabled(s.recovery.reading())
             .gap(6.0)
             .px(11.0)
             .h(24.0)
