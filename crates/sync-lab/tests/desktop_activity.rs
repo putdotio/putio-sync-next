@@ -372,7 +372,10 @@ fn network_edits_keep_the_download_running_and_respect_a_newer_cli_limit() -> io
         window.title("Network")
     };
     open()?;
-    window.keys(&["Tab", "ctrl+a", "5", "1", "2", "Return"])?;
+    window.keys(&["Tab", "ctrl+a", "0", "Return"])?;
+    window.title("Network")?;
+    check(initial.revision, initial.download_limit_kib)?;
+    window.keys(&["ctrl+a", "5", "1", "2", "Return"])?;
     window.title("Downloading")?;
     let saved = initial.revision + 1;
     check(saved, 512)?;
@@ -882,6 +885,10 @@ fn issues_requires_a_fresh_click_to_restore_only_the_selected_nested_file() -> i
     }
     // From Issues, tab past Pause and the first file to the second Restore.
     window.keys(&["Tab", "Tab", "Tab", "Return"])?;
+    window.title("Review files again")?;
+    window.keys(&["ctrl+comma"])?;
+    window.title("Network")?;
+    window.keys(&["Escape"])?;
     window.title("Review files again")?;
     assert!(!selected.try_exists()?);
     assert!(!sibling.try_exists()?);
