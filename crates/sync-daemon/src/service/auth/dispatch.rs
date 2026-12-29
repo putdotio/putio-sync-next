@@ -651,6 +651,9 @@ impl Owner {
         let mut refresh = None;
         let mut ready = None;
         let command = match &command {
+            Command::CancelDownload { .. } => {
+                return Err(io::Error::other("Download is no longer scheduled."));
+            }
             Command::Login => {
                 auth.prepare()?;
                 let attempt = auth.begin(Instant::now()).await?;

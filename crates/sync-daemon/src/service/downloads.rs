@@ -109,6 +109,7 @@ enum Plan {
 }
 
 pub(super) struct Pair {
+    queue_id: Option<u64>,
     settings: folders::Pair,
     pace: Pace,
     source: Option<Source>,
@@ -151,6 +152,7 @@ impl Pair {
     fn new(settings: folders::Pair) -> Self {
         let now = Instant::now();
         Self {
+            queue_id: None,
             settings,
             pace: Pace::new(FULL),
             source: None,
@@ -428,6 +430,7 @@ impl Pair {
         if let Some(path) = self.tally.as_mut().and_then(|t| t.missing.remove(&file)) {
             recent.retain(|row| row.pair != name || row.path != path);
             recent.push_front(ActivityFile {
+                cancel: None,
                 pair: name.to_owned(),
                 path,
                 state: ActivityState::Downloaded,
@@ -515,7 +518,10 @@ impl<W: Write> Write for Counted<'_, W> {
     }
 }
 
-struct Worker {
+pub(super) struct Worker {
+    // A durable request can resume after restart. A button belongs to one worker.
+    cancel_token: Option<String>,
+    cancelling: Option<((u64, u64), sync_client::Responder)>,
     received: Arc<AtomicU64>,
     total: u64,
     pair: String,
@@ -524,6 +530,37 @@ struct Worker {
     /// Its ID on put.io.
     file: u64,
     cancel: watch::Sender<bool>,
+}
+
+impl Worker {
+    pub(super) fn wait_for_cancel(&mut self, scope: (u64, u64), response: sync_client::Responder) {
+        self.cancelling = Some((scope, response));
+        self.cancel.send_replace(true);
+    }
+}
+
+fn changed_download() -> io::Error {
+    io::Error::other("This download changed. Check Activity and try again.")
+}
+
+fn cancel_request(
+    profile: &mut Profile,
+    account: u64,
+    pair: &mut Pair,
+    request: &str,
+) -> io::Result<()> {
+    let source = pair.source.as_ref().ok_or_else(changed_download)?;
+    let result = profile.cancel(account, request, || Ok(source.clone()), |_| Ok(()));
+    pair.scan = Default::default();
+    if pair.current_plan() {
+        pair.plan = Plan::NeedsComparison;
+    }
+    pair.survey = Some(Instant::now());
+    pair.queue_id = None;
+    if !matches!(result?.outcome, sync_core::profile::Outcome::Cancelled) {
+        return Err(changed_download());
+    }
+    Ok(())
 }
 
 pub(super) struct Downloads {
@@ -602,6 +639,58 @@ impl Downloads {
         pair.filter(|pair| pair.is_shown(shown))
     }
 
+    pub(super) fn cancel_download(
+        &mut self,
+        profile: &mut Profile,
+        owner: &Owner,
+        scope: (u64, u64),
+        name: &str,
+        token: &str,
+    ) -> io::Result<Option<&mut Worker>> {
+        let (account, revision) = scope;
+        if owner.account() != Some(account)
+            || self.current != Some(scope)
+            || profile.runtime()?.1
+            || profile.current()?.0 != revision
+        {
+            return Err(changed_download());
+        }
+        let pair = self.pairs.get_mut(name).ok_or_else(changed_download)?;
+        if token.starts_with("running:") {
+            let worker = self
+                .running
+                .values_mut()
+                .find(|w| {
+                    w.pair == name
+                        && w.cancel_token.as_deref() == Some(token)
+                        && !*w.cancel.borrow()
+                        && pair.connects(&w.settings)
+                })
+                .ok_or_else(changed_download)?;
+            return Ok(Some(worker));
+        }
+        let queue = pair.queue_id.ok_or_else(changed_download)?;
+        let file = token
+            .strip_prefix(&format!("queued:{queue}:"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(changed_download)?;
+        let next = Next::Download(file);
+        if !pair.current_plan()
+            || !pair.next.contains(&next)
+            || pair.held.contains_key(&next)
+            || pair.affected(file, self.hints.as_ref())
+        {
+            return Err(changed_download());
+        }
+        let source = pair.source.as_ref().ok_or_else(changed_download)?;
+        let request = profile
+            .request_download(source, name, file, |_| Ok(()))?
+            .ok_or_else(changed_download)?;
+        pair.next.retain(|entry| entry != &next);
+        cancel_request(profile, account, pair, &request)?;
+        Ok(None)
+    }
+
     pub(super) fn activity(
         &self,
         profile: &Profile,
@@ -634,6 +723,7 @@ impl Downloads {
                     continue;
                 };
                 rows.push(ActivityFile {
+                    cancel: worker.cancel_token.clone(),
                     pair: name.to_owned(),
                     path: path.clone(),
                     state: ActivityState::Downloading {
@@ -664,6 +754,10 @@ impl Downloads {
                 }
                 if let Ok(total) = profile.missing_bytes(source, next) {
                     rows.push(ActivityFile {
+                        cancel: pair
+                            .queue_id
+                            .filter(|_| pair.current_plan())
+                            .map(|queue| format!("queued:{queue}:{id}")),
                         pair: name.to_owned(),
                         path: path.clone(),
                         state: ActivityState::Waiting { total },
@@ -1343,6 +1437,10 @@ impl Downloads {
                 self.running.insert(
                     worker_id,
                     Worker {
+                        cancel_token: getrandom::u64()
+                            .ok()
+                            .map(|nonce| format!("running:{nonce}")),
+                        cancelling: None,
                         received,
                         total,
                         settings: pair.settings.clone(),
@@ -1402,6 +1500,30 @@ impl Downloads {
             Ok((_, fetched)) => profile.finish_fetch(fetched, now, |_| Ok(())),
             Err(error) => Err(io::Error::other(error)),
         };
+        if let Some((scope, response)) = worker.cancelling {
+            // finish_fetch has released the writer's lease. Never publish this result,
+            // even if it finished just before the cancellation signal.
+            let reply = (|| {
+                if self.current != Some(scope)
+                    || profile.runtime()?.1
+                    || profile.current()?.0 != scope.1
+                {
+                    return Err(changed_download());
+                }
+                let pair = self
+                    .pairs
+                    .get_mut(&worker.pair)
+                    .filter(|pair| pair.connects(&worker.settings))
+                    .ok_or_else(changed_download)?;
+                cancel_request(profile, scope.0, pair, &worker.request)?;
+                let mut snapshot = super::glance(profile, None, None, None)?;
+                snapshot.account = Some(scope.0);
+                Ok(snapshot)
+            })();
+            if let Err(error) = response.reply(reply.map_err(|e| e.to_string())) {
+                eprintln!("Service connection closed: {}", error.kind());
+            }
+        }
         let Some((account, _)) = self.current else {
             return Ok(());
         };
@@ -1519,6 +1641,7 @@ fn survey(
             pair.undoing = survey.undoing;
             let again = survey.again || survey.dropping || survey.removed.is_some();
             pair.next = survey.next;
+            pair.queue_id = getrandom::u64().ok();
             pair.aside.clear();
             let stuck = survey.stuck.into_iter();
             let stuck: Vec<_> = stuck.map(|(id, error)| (Next::Resume(id), error)).collect();
@@ -1990,6 +2113,8 @@ fn a_cancelled_download_waits_until_the_next_survey() -> io::Result<()> {
         .workers
         .spawn_on(std::future::pending(), runtime.handle());
     let worker = Worker {
+        cancel_token: None,
+        cancelling: None,
         received: Arc::default(),
         total: 1,
         pair: "films".into(),
@@ -2136,6 +2261,25 @@ fn a_listed_file_with_a_pending_update_leaves_other_files_a_retry() -> io::Resul
     assert_eq!(pair.next_survey(None), Some(retry));
     pair.hint.note(retry, None);
     assert_eq!(pair.next_survey(None), None);
+    Ok(())
+}
+
+#[test]
+fn cancelling_after_a_failed_listing_does_not_reuse_the_old_catalog() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let (mut profile, source) = two_pairs(&base)?;
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    downloads.reload(&mut profile, 7)?;
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    let request = profile
+        .request_download(&source, "films", 11, |_| Ok(()))?
+        .unwrap();
+    pair.source = Some(source);
+    pair.plan = Plan::NeedsListing;
+    cancel_request(&mut profile, 7, pair, &request)?;
+    assert!(pair.next_survey(None).is_none());
+    assert!(!pair.fresh());
     Ok(())
 }
 
@@ -2622,6 +2766,7 @@ pub(super) fn exercise_pairs(
         assert_eq!(
             rows,
             [ActivityFile {
+                cancel: None,
                 pair: "shows".into(),
                 path: "first".into(),
                 state: ActivityState::Downloaded,
@@ -2785,6 +2930,13 @@ pub(super) fn exercise_queued_download(
         view.folders.as_ref().unwrap().activity,
         [
             ActivityFile {
+                cancel: downloads
+                    .running
+                    .values()
+                    .next()
+                    .unwrap()
+                    .cancel_token
+                    .clone(),
                 pair: "films".into(),
                 path: "first".into(),
                 state: ActivityState::Downloading {
@@ -2793,6 +2945,14 @@ pub(super) fn exercise_queued_download(
                 },
             },
             ActivityFile {
+                cancel: Some(format!(
+                    "queued:{}:{}",
+                    downloads.pairs["films"].queue_id.unwrap(),
+                    match downloads.pairs["films"].next.front().unwrap() {
+                        Next::Download(id) => *id,
+                        _ => unreachable!(),
+                    }
+                )),
                 pair: "films".into(),
                 path: "second".into(),
                 state: ActivityState::Waiting { total: 0 },
