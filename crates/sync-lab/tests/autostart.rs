@@ -181,6 +181,43 @@ fn a_profile_swap_after_enable_restores_the_stopped_service_mask() -> io::Result
 }
 
 #[test]
+fn rollback_handles_a_failed_disable_or_permission_reload() -> io::Result<()> {
+    for fail_reload in [false, true] {
+        let sync = installed(371)?;
+        let parked = allowed_profile(&sync)?;
+        let args = ["autostart", "on"];
+        let on = command(&sync, &working(&sync, ""), &args)?;
+        assert_eq!(with_umask(on, 0o077)?.code, Some(0));
+        let file = unit(&sync);
+        let link = sync.home.path().join(WANTS).join(file.file_name().unwrap());
+        fs::remove_file(&link)?;
+        let profile = sync.profile();
+        let cases = format!(
+            " daemon-reload) if [ -e \"$HOME/enabled\" ] && {fail_reload}; then exit 1; fi;;
+              enable) touch \"$HOME/enabled\"; ln -s '{}' '{}'; mv '{}' '{}' && mv '{}' '{}';;
+              disable) exit 1;;",
+            file.display(),
+            link.display(),
+            profile.display(),
+            profile.with_extension("moved").display(),
+            parked.display(),
+            profile.display()
+        );
+        let failed = with_umask(command(&sync, &cases, &args)?, 0o022)?;
+        assert_eq!(failed.code, Some(1), "{failed:?}");
+        assert!(failed.err.contains("profile changed"), "{failed:?}");
+        assert!(!link.is_symlink(), "left the disabled service enabled");
+        assert!(fs::read_to_string(file)?.contains("\nUMask=0077\n"));
+        assert_eq!(
+            failed.err.contains("systemctl --user daemon-reload"),
+            fail_reload,
+            "{failed:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_failed_reload_cannot_delete_a_later_registration() -> io::Result<()> {
     let sync = installed(369)?;
     let file = unit(&sync);

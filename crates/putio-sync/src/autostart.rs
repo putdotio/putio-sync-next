@@ -374,34 +374,54 @@ impl Autostart {
         {
             self.save(protected, false)
                 .map_err(|e| self.write_error(e))?;
-            manager::reload();
+            if !manager::reload() {
+                return Err(Failure::Failed(
+                    "The previous permissions are saved, but systemd may still use the new permissions. Run \"systemctl --user daemon-reload\" before starting Sync.".into(),
+                ));
+            }
         }
         Ok(())
     }
 
     /// Undo only this installation. Never unload a launchd job: it may own a running daemon.
     pub(crate) fn rollback(&self, registration: &Registration, failure: Failure) -> Failure {
-        let undo = || -> io::Result<()> {
+        let undo = || -> io::Result<bool> {
             #[cfg(target_os = "linux")]
-            if !registration.enabled && registration.current(&self.file)? {
-                manager::unregister(self);
-            }
+            let unlinked = !registration.enabled
+                && registration.current(&self.file)?
+                && manager::undo_enable(self, registration)?;
             if registration.new && registration.current(&self.file)? {
                 fs::remove_file(&self.file)?;
-                manager::reload();
+                return Ok(manager::reload());
             }
-            Ok(())
+            #[cfg(target_os = "linux")]
+            if unlinked && registration.restore.is_none() {
+                return Ok(manager::reload());
+            }
+            Ok(true)
         };
-        if let Err(error) = undo()
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return self.remove_error(error);
+        let mut message = failure;
+        match undo() {
+            Ok(false) => {
+                message = Failure::Failed(format!(
+                    "{} Sync could not reload the login settings. Run \"systemctl --user daemon-reload\".",
+                    message.text()
+                ))
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                message = Failure::Failed(format!(
+                    "{} {}",
+                    message.text(),
+                    self.remove_error(error).text()
+                ));
+            }
+            _ => (),
         }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.restore_permissions(registration) {
-            return error;
+            return Failure::Failed(format!("{} {}", message.text(), error.text()));
         }
-        failure
+        message
     }
 
     /// Whether the system runs the daemon of this service now.
@@ -945,9 +965,35 @@ mod manager {
         address.split(",guid=").next().filter(|bus| !bus.is_empty())
     }
 
+    fn wants(service: &Autostart) -> PathBuf {
+        service
+            .file
+            .with_file_name("default.target.wants")
+            .join(unit())
+    }
+
     pub fn enabled(service: &Autostart) -> bool {
-        let link = service.file.with_file_name("default.target.wants");
-        link.join(unit()).symlink_metadata().is_ok()
+        wants(service).symlink_metadata().is_ok()
+    }
+
+    pub fn undo_enable(
+        service: &Autostart,
+        registration: &super::Registration,
+    ) -> std::io::Result<bool> {
+        unregister(service);
+        let link = wants(service);
+        if !registration.current(&service.file)? {
+            return Ok(false);
+        }
+        let target = match fs::read_link(&link) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        if target != service.file && target != Path::new("..").join(unit()) {
+            return Ok(false);
+        }
+        fs::remove_file(link)?;
+        Ok(true)
     }
 
     pub fn refuses(service: &Autostart) -> bool {
