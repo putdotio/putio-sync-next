@@ -40,8 +40,12 @@ The CLI also supports `putio-sync plan NAME` and `putio-sync folders restore NAM
 An incomplete private staging file can still take up space.
 Open **Network** (⌘, on macOS or Ctrl+, on Linux) to set the shared download
 limit in KiB/s. The effective limit shows the lower of the saved shared cap and
-the selected folder’s cap. Folder caps are read-only here. **Restore Default**
-fills in 1048576 KiB/s. Choose **Save** to apply it or **Cancel** to discard it.
+the selected folder’s cap. **Restore Default** fills in 1048576 KiB/s.
+
+Choose the value beside the folder name to edit just that folder. **Use Shared
+Limit** removes its cap when you save. Clearing the field by hand does not.
+Save or cancel a shared edit before switching to a folder. **Save** applies
+the change and returns to Activity. **Cancel** discards it.
 If another client changes settings, cancel and reopen Network before editing.
 
 Use **Next Folder** to change pairs. Pause and Resume change the selected folder pair

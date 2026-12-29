@@ -241,6 +241,7 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
             if index.is_none() || revision != updated {
                 window.recovery.invalidate();
                 if index.is_none() {
+                    window.network.lost_selection();
                     window.filter = view::Filter::All;
                 }
                 window.reveal = None;

@@ -327,6 +327,17 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
     Ok(())
 }
 
+fn lab_cli(lab: &Lab, args: &[&str]) -> io::Result<Vec<u8>> {
+    let output = Process::new(env!("CARGO_BIN_EXE_lab-cli"))
+        .env_clear()
+        .arg("--profile")
+        .arg(lab.profile())
+        .args(args)
+        .output()?;
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    Ok(output.stdout)
+}
+
 #[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn network_edits_keep_the_download_running_and_respect_a_newer_cli_limit() -> io::Result<()> {
@@ -354,17 +365,6 @@ fn network_edits_keep_the_download_running_and_respect_a_newer_cli_limit() -> io
         assert_eq!(folders.activity[0].cancel.as_ref(), Some(&token));
         Ok(())
     };
-    let cli = |args: &[&str]| -> io::Result<_> {
-        let output = Process::new(env!("CARGO_BIN_EXE_lab-cli"))
-            .env_clear()
-            .arg("--profile")
-            .arg(lab.profile())
-            .args(args)
-            .output()?;
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        Ok(output.stdout)
-    };
-
     let window = Window::open(&lab, None)?;
     let open = || {
         window.title("Downloading")?;
@@ -388,12 +388,12 @@ fn network_edits_keep_the_download_running_and_respect_a_newer_cli_limit() -> io
     window.title("Downloading")?;
     let saved = initial.revision + 1;
     check(saved, 512)?;
-    let status: serde_json::Value = serde_json::from_slice(&cli(&["status", "--json"])?)?;
+    let status: serde_json::Value = serde_json::from_slice(&lab_cli(&lab, &["status", "--json"])?)?;
     assert_eq!(status["folders"][0]["state"], "downloading");
 
     open()?;
     window.keys(&["Tab", "ctrl+a", "2", "5", "6"])?;
-    cli(&["set-limit", "768", &saved.to_string()])?;
+    lab_cli(&lab, &["set-limit", "768", &saved.to_string()])?;
     window.title("Settings changed")?;
     let unchanged = |title: &str| {
         let start = Instant::now();
@@ -408,14 +408,135 @@ fn network_edits_keep_the_download_running_and_respect_a_newer_cli_limit() -> io
     window.keys(&["Escape"])?;
 
     open()?;
-    window.keys(&["Tab", "Tab", "Return"])?;
+    window.keys(&["Tab", "Tab", "Tab", "Return"])?;
     unchanged("Network")?;
     window.keys(&["ctrl+Return"])?;
     window.title("Downloading")?;
     check(saved + 2, 1_048_576)?;
+    for (revision, keys, expected_limit) in [
+        (saved + 3, &["Tab", "2", "5", "6", "Return"][..], Some(256)),
+        (
+            saved + 4,
+            &["Tab", "Tab", "Return", "ctrl+Return"][..],
+            None,
+        ),
+    ] {
+        open()?;
+        window.keys(&["Tab", "Tab", "Return"])?;
+        window.title("Folder Limit")?;
+        window.keys(keys)?;
+        window.title("Downloading")?;
+        check(revision, 1_048_576)?;
+        let folders = daemon.call(Command::Snapshot)?.folders.unwrap();
+        assert_eq!(folders.pairs[0].download_limit_kib, expected_limit);
+    }
     lab.cloud.release();
     window.title("Up to date")?;
     assert!(fs::read(local.join("reef.mkv"))? == expected);
+    window.quit()
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn selected_folder_can_rejoin_the_shared_limit_and_rejects_a_stale_save() -> io::Result<()> {
+    let mut library = Library::new(364);
+    let dives = library.folder(0, "Dives");
+    let reefs = library.folder(0, "Reefs");
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let shared = daemon.call(Command::SetLimit {
+        revision: daemon.call(Command::Snapshot)?.revision,
+        kib: 1024,
+    })?;
+    let config = format!(
+        "download_limit_kib = 1024\n\
+         [folders.{ACCOUNT}.pairs.Dives]\nlocal = {:?}\nremote = {dives}\nmode = 'download'\ndownload_limit_kib = 128\n\
+         [folders.{ACCOUNT}.pairs.Reefs]\nlocal = {:?}\nremote = {reefs}\nmode = 'download'\n",
+        lab.local("dives")?,
+        lab.local("reefs")?,
+    );
+    let preview = daemon.call(Command::Preview {
+        account: ACCOUNT,
+        revision: shared.revision,
+        config,
+    })?;
+    let token = preview.folders.unwrap().preview.unwrap().token;
+    let initial = daemon.call(Command::Apply { token })?.revision;
+    let check = |revision, shared, reefs| -> io::Result<()> {
+        let snapshot = daemon.call(Command::Snapshot)?;
+        assert_eq!(snapshot.revision, revision);
+        assert_eq!(snapshot.download_limit_kib, shared);
+        let folders = snapshot.folders.unwrap();
+        let limits = folders
+            .pairs
+            .iter()
+            .map(|p| (p.name.as_str(), p.download_limit_kib));
+        assert_eq!(
+            limits.collect::<Vec<_>>(),
+            [("Dives", Some(128)), ("Reefs", reefs)]
+        );
+        Ok(())
+    };
+
+    let window = Window::open(&lab, None)?;
+    let open = || {
+        window.keys(&["ctrl+comma"])?;
+        window.title("Network")?;
+        window.keys(&["Tab", "Tab", "Return"])?;
+        window.title("Folder Limit")
+    };
+    // The connecting window also says Activity. Network requires a folder snapshot.
+    wait("Network ready", || {
+        window.keys(&["ctrl+comma"])?;
+        Ok(window.current_title()? == "put.io Sync · Network")
+    })?;
+    window.keys(&["Escape"])?;
+    window.title("Activity")?;
+    window.keys(&["Tab", "Tab", "Tab", "Tab", "Tab", "Return"])?; // Next Folder
+    open()?;
+    window.keys(&["Tab", "ctrl+a", "5", "1", "2", "Return"])?;
+    window.title("Activity")?;
+    check(initial + 1, 1024, Some(512))?;
+
+    open()?;
+    window.keys(&["Tab", "ctrl+a", "BackSpace", "Return", "Escape"])?;
+    window.title("Activity")?;
+    check(initial + 1, 1024, Some(512))?;
+
+    open()?;
+    window.keys(&["Tab", "Tab", "Return"])?;
+    window.title("Folder Limit")?;
+    check(initial + 1, 1024, Some(512))?;
+    window.keys(&["ctrl+Return"])?;
+    window.title("Activity")?;
+    check(initial + 2, 1024, None)?;
+
+    window.keys(&["ctrl+comma"])?;
+    window.title("Network")?;
+    window.keys(&["Tab", "ctrl+a", "7", "6", "8", "Return"])?;
+    window.title("Activity")?;
+    check(initial + 3, 768, None)?;
+
+    open()?;
+    window.keys(&["Tab", "ctrl+a", "2", "5", "6"])?;
+    lab_cli(
+        &lab,
+        &[
+            "folders",
+            "limit",
+            &ACCOUNT.to_string(),
+            &(initial + 3).to_string(),
+            "Reefs",
+            "384",
+        ],
+    )?;
+    window.title("Settings changed")?;
+    window.keys(&["Return", "ctrl+Return"])?;
+    window.title("Settings changed")?;
+    window.keys(&["Escape"])?;
+    window.title("Activity")?;
+    check(initial + 4, 768, Some(384))?;
     window.quit()
 }
 
