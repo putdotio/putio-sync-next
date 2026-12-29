@@ -472,7 +472,14 @@ fn check_cancel_reply(workers: usize) -> io::Result<()> {
             .iter()
             .filter(|line| line.starts_with("GET https://s1.put.io/download/"))
             .count();
-        Ok(requests == workers)
+        if requests != workers {
+            return Ok(false);
+        }
+        // Cloud::hold lets the first block through. Seeing the GET alone
+        // doesn't mean the daemon has counted those bytes yet.
+        let folders = daemon.call(Command::Snapshot)?.folders.unwrap();
+        let progress = folders.pairs[0].downloads.unwrap_or_default();
+        Ok(progress.running == workers as u64 && progress.received == workers as u64 * 16 * 1024)
     })?;
 
     let snapshot = daemon.call(Command::Snapshot)?;
