@@ -26,6 +26,11 @@ fresh preview. This example leaves start-at-login settings alone.
 
 Activity refreshes once a second. The service shares up to 20 active, queued and
 recently downloaded files across all pairs. A queued resume appears once it starts.
+Time remaining uses the change in received bytes between consecutive snapshots.
+The footer shows speed when every running file in the selected folder has a
+measurement. Estimates disappear on a stall or settings change. Use the magnifier
+to reveal a completed file in Finder or the Linux file manager. If Linux cannot
+select the file, Sync asks the desktop to open its containing folder.
 Use **Next Folder** to change pairs. Pause and Resume change the selected folder pair
 for every client. Closing the window leaves the service running. This example has
 no default profile and never launches the service. Headless renders take one snapshot.
