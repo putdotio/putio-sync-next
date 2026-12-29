@@ -226,6 +226,15 @@ fn many_deleted_files_are_listed_in_pages_and_restored_together() -> io::Result<
     let step = |name: &str, start: Instant| println!("{name}: {:?}", start.elapsed());
     let start = Instant::now();
     case.wait(&all)?;
+    // The final rename is visible before the daemon commits its receipt.
+    // Delete only files the daemon has acknowledged as installed.
+    until("waiting for the last download receipt", || {
+        let folders = daemon.call(Command::Snapshot)?.folders;
+        Ok(folders.is_some_and(|folders| {
+            let pair = &folders.pairs[0];
+            pair.downloads.is_none() && pair.state == Some(sync_client::State::UpToDate)
+        }))
+    })?;
     step("downloaded", start);
     for path in all.keys() {
         fs::remove_file(case.local.join(path))?;
