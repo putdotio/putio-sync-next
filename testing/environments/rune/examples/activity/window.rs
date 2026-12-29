@@ -6,6 +6,8 @@ use sync_client::{Command, Mode, Pair, Snapshot, State, call};
 
 #[path = "onboarding.rs"]
 mod onboarding;
+#[path = "restore.rs"]
+mod restore;
 #[path = "signin.rs"]
 mod signin;
 #[path = "transfer.rs"]
@@ -76,7 +78,8 @@ struct Update {
 }
 
 struct Window {
-    last_cancel: Option<Instant>,
+    recovery: restore::Recovery,
+    last_file_action: Option<Instant>,
     sampled: Option<Instant>,
     rates: transfer::Rates,
     reveal: Option<transfer::Reveal>,
@@ -94,7 +97,8 @@ struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
-            last_cancel: None,
+            recovery: restore::Recovery::default(),
+            last_file_action: None,
             sampled: None,
             rates: transfer::Rates::default(),
             reveal: None,
@@ -180,7 +184,13 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     rates.expire(sampled, now, |delay| tx.wake_after_key(RATE, delay));
     let changed = changed || window.rates != rates;
     window.rates = rates;
-    if reply.is_none() && next == window.activity {
+    if reply.is_none()
+        && next == window.activity
+        && !matches!(
+            window.recovery,
+            restore::Recovery::Checking { retries: 1.., .. }
+        )
+    {
         return changed;
     }
     window.index = match (&window.activity, &next) {
@@ -203,11 +213,17 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
                 p.name == selected.name && p.remote == selected.remote && p.local == selected.local
             });
             if index.is_none() || revision != updated {
+                window.recovery.invalidate();
+                if index.is_none() {
+                    window.filter = view::Filter::All;
+                }
                 window.reveal = None;
             }
             index.unwrap_or(0)
         }
         _ => {
+            window.recovery.invalidate();
+            window.filter = view::Filter::All;
             window.reveal = None;
             0
         }
@@ -224,22 +240,57 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     if window.activity == Activity::SignedOut {
         window.sign_in = signin::SignIn::Welcome;
     }
+    let periodic = reply.is_none();
     if let Some(result) = reply {
         window.pending = false;
-        if let Activity::Empty { account, revision } = next {
+        if matches!(window.recovery, restore::Recovery::Abandoned) {
+            window.recovery = restore::Recovery::Idle;
+        } else if let Activity::Empty { account, revision } = next {
             if matches!(window.activity, Activity::Empty { account: old, .. } if account == old) {
                 window.draft.receive(account, revision, result);
             }
+        } else if window.recovery.waiting() {
+            window.recovery_reply(&next, result);
         } else {
             window.failed = result.is_err();
         }
     }
+    if window.filter == view::Filter::Issues
+        && !window.pending
+        && let Activity::Folders { pairs, account, .. } = &next
+    {
+        let selected = &pairs[window.index];
+        if selected.unavailable.is_some() || selected.state == Some(State::Unavailable) {
+            window.recovery = restore::Recovery::Idle;
+        } else if periodic
+            && let restore::Recovery::Checking {
+                review,
+                retries: retries @ 1..,
+            } = window.recovery
+        {
+            window.load_files(*account, selected.name.clone(), review, retries - 1);
+        } else if matches!(window.recovery, restore::Recovery::Idle)
+            && selected.mode == Mode::Download
+        {
+            window.load_files(*account, selected.name.clone(), false, 5);
+        }
+    }
     let title = match &next {
         Activity::SignedOut => "Sign in",
-        Activity::Folders { pairs, .. } if pairs.len() == 1 => status(&pairs[0]),
+        Activity::Folders { pairs, .. } => window
+            .recovery
+            .title()
+            .filter(|_| window.filter == view::Filter::Issues)
+            .unwrap_or_else(|| {
+                if pairs.len() == 1 {
+                    status(&pairs[0])
+                } else {
+                    "Activity"
+                }
+            }),
         Activity::Stopped(_) => "Stopped",
         Activity::Empty { .. } => window.draft.title(),
-        _ => "Activity",
+        Activity::Message(_) => "Activity",
     };
     tx.set_title(format!("put.io Sync · {title}"));
     window.activity = next;
