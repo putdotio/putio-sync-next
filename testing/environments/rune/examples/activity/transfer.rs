@@ -69,7 +69,12 @@ impl Rates {
                     else {
                         return None;
                     };
-                    if size != total || received <= old || received > total {
+                    if file.cancel.as_deref().is_none_or(str::is_empty)
+                        || prior.cancel != file.cancel
+                        || size != total
+                        || received <= old
+                        || received > total
+                    {
                         return None;
                     }
                     let speed = ((received - old) as f64 / elapsed.as_secs_f64()).round() as u64;
@@ -144,6 +149,7 @@ mod estimates {
             files: rows
                 .iter()
                 .map(|&(pair, path, received)| ActivityFile {
+                    cancel: Some(format!("running:{pair}:{path}")),
                     pair: pair.into(),
                     path: path.into(),
                     state: ActivityState::Downloading {
@@ -186,6 +192,36 @@ mod estimates {
         assert_eq!(rates.speed(files, "A", 2), Some(24_000_100));
         assert_eq!(rates.speed(files, "B", 1), Some(50));
         assert_eq!(rates.speed(files, "A", 3), None);
+    }
+
+    #[test]
+    fn missing_worker_identity_cannot_confirm_progress() {
+        for token in [None, Some(String::new())] {
+            let mut old = snapshot(1, 1, &[("A", "video", 500)]);
+            let mut next = snapshot(1, 1, &[("A", "video", 900)]);
+            for state in [&mut old, &mut next] {
+                let Activity::Folders { files, .. } = state else {
+                    unreachable!()
+                };
+                files[0].cancel.clone_from(&token);
+            }
+            let rates = Rates::between(&old, &next, Some(Duration::from_secs(1)));
+            assert_eq!(rates.0, [None]);
+        }
+    }
+
+    #[test]
+    fn a_replacement_worker_starts_a_new_sample() {
+        let mut old = snapshot(1, 1, &[("A", "video", 500)]);
+        let mut next = snapshot(1, 1, &[("A", "video", 900)]);
+        for (state, token) in [(&mut old, "old"), (&mut next, "new")] {
+            let Activity::Folders { files, .. } = state else {
+                unreachable!()
+            };
+            files[0].cancel = Some(token.into());
+        }
+        let rates = Rates::between(&old, &next, Some(Duration::from_secs(1)));
+        assert_eq!(rates.0, [None]);
     }
 
     #[test]

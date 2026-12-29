@@ -34,6 +34,13 @@ pub use unix::{
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Command {
     Snapshot,
+    /// Cancel only the scheduled version shown in Activity.
+    CancelDownload {
+        account: u64,
+        revision: u64,
+        name: String,
+        token: String,
+    },
     Stop,
     Start,
     /// Stop and end the service. The connection closes when its process has ended.
@@ -229,6 +236,9 @@ pub struct Folders {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ActivityFile {
+    /// Opaque, scoped to this running request or queue entry. Older services omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<String>,
     pub pair: String,
     /// Relative to the local folder of this pair.
     pub path: PathBuf,
@@ -251,6 +261,7 @@ fn activity_is_optional_on_the_wire() {
     let mut folders: Folders = serde_json::from_value(old.clone()).unwrap();
     assert_eq!(serde_json::to_value(&folders).unwrap(), old);
     folders.activity.push(ActivityFile {
+        cancel: None,
         pair: "films".into(),
         path: "new/film".into(),
         state: ActivityState::Downloading {

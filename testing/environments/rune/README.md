@@ -31,6 +31,11 @@ The footer shows speed when every running file in the selected folder has a
 measurement. Estimates disappear on a stall or settings change. Use the magnifier
 to reveal a completed file in Finder or the Linux file manager. If Linux cannot
 select the file, Sync asks the desktop to open its containing folder.
+The circled × cancels the displayed version of one running or queued download.
+Other files keep downloading. Sync remembers the cancellation after restart.
+To bring it back, find its ID with `putio-sync plan NAME` and run
+`putio-sync folders restore NAME ID` against the same profile. An incomplete
+private staging file can still take up space.
 Use **Next Folder** to change pairs. Pause and Resume change the selected folder pair
 for every client. Closing the window leaves the service running. This example has
 no default profile and never launches the service. Headless renders take one snapshot.
@@ -50,8 +55,11 @@ Sign-in tests use the lab vault and intercept browser launches. They check
 cancellation, expiry and approval of a replacement code. The
 first-run test sets `SYNC_ACTIVITY_DESTINATION` to preselect an empty directory
 instead of opening the system picker. It checks that a changed listing invalidates
-confirmation. The Activity test pauses and resumes from both clients. Both tests
-quit Activity and check the completed file.
+confirmation. Activity tests pause and resume from both clients. One moves the
+original folder aside and puts an empty folder at the same path. Sync leaves
+the replacement alone and stays paused when the original returns. The test
+resumes from Activity and checks the downloaded bytes. This simulates a missing
+folder on one filesystem. Physical drive removal needs a separate check.
 
 ## Try the download-only preview
 

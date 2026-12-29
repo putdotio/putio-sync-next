@@ -392,6 +392,38 @@ fn serve(
         if let Ok((Command::End, response)) = incoming {
             end(&profile, response);
         }
+        if let Ok((
+            Command::CancelDownload {
+                account,
+                revision,
+                name,
+                token,
+            },
+            response,
+        )) = incoming
+        {
+            let reply = match glance(&profile, None, None, None) {
+                Ok(mut state) => {
+                    state.account = owner.account();
+                    let scope = (account, revision);
+                    match fetches.cancel_download(&mut profile, &state, scope, &name, &token) {
+                        Ok(Some(worker)) => {
+                            worker.wait_for_cancel(account, response);
+                            continue;
+                        }
+                        Ok(None) => {
+                            Ok(fetches.cancel_reply(&profile, state, owner.glance(&profile)))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = response.reply(reply.map_err(|e| e.to_string())) {
+                eprintln!("Service connection closed: {}", error.kind());
+            }
+            continue;
+        }
         let mut dispatch = |command, response: &mut Responder| {
             #[cfg(feature = "drop-persistence")]
             {
@@ -1248,6 +1280,9 @@ fn handle(
             folders::check_account(catalog, account)?;
             profile.pause(catalog, revision, &name, paused)?;
             None
+        }
+        Command::CancelDownload { .. } => {
+            return Err(io::Error::other("Download is no longer scheduled."));
         }
         Command::Retry { account, name } => {
             profile.retry_downloads(account, &name)?;
