@@ -280,6 +280,11 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
         for value in [name.as_str(), label] {
             assert!(text.contains(value), "{label}: missing {value} in {text}");
         }
+        assert_eq!(
+            text.contains("Reveal "),
+            wanted == State::UpToDate,
+            "{label}: unexpected reveal availability in {text}"
+        );
         if wanted != State::Paused {
             for file in ["coral.mkv", "coral.srt", "reef.mkv", "reef.srt"] {
                 assert!(text.contains(file), "{label}: missing {file} in {text}");
@@ -319,6 +324,75 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
     lab.cloud.release();
     render(State::UpToDate, "Up to date")?;
     assert!(fs::read(local.join("coral.mkv"))? == expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn reveal_selects_the_downloaded_file_or_opens_its_parent() -> io::Result<()> {
+    let mut library = Library::new(364);
+    let remote = library.folder(0, "Dives");
+    let nested = library.folder(remote, "Reef #1");
+    let file = library.file(nested, "coral #2.mkv", 32_768);
+    let expected = library.bytes(file)?;
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("dives")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("Dives", &local, remote)?;
+    wait("completed nested download", || {
+        let folders = daemon.call(Command::Snapshot)?.folders.expect("folders");
+        Ok(folders.pairs[0].state == Some(State::UpToDate))
+    })?;
+    assert!(fs::read(local.join("Reef #1/coral #2.mkv"))? == expected);
+    let root = reqwest::Url::from_directory_path(&local).unwrap();
+    let folder = format!("{root}Reef%20%231");
+    let item = format!("['{folder}/coral%20%232.mkv']");
+
+    for fallback in [false, true] {
+        let home = tempfile::tempdir()?;
+        let calls = home.path().join("calls");
+        let done = home.path().join("done");
+        let gdbus = home.path().join("gdbus");
+        fs::write(
+            &gdbus,
+            r#"#!/bin/sh
+printf '%s\n' "${0##*/}" "$@" >> "$HOME/calls"
+if [ "${0##*/}" = gdbus ] && [ "$FAIL_GDBUS" = true ]; then exit 1; fi
+: > "$HOME/done"
+"#,
+        )?;
+        fs::set_permissions(&gdbus, fs::Permissions::from_mode(0o700))?;
+        fs::hard_link(&gdbus, home.path().join("xdg-open"))?;
+        let mut command = isolated(&activity(), home.path());
+        command
+            .env("SYNC_ACTIVITY_PROFILE", lab.profile())
+            .env("PATH", home.path())
+            .env("FAIL_GDBUS", fallback.to_string());
+        let window = Window::launch(command, home)?;
+        window.title("Up to date")?;
+        assert!(!calls.try_exists()?);
+        window.keys(&["Tab", "Tab", "Tab", "Tab", "Tab", "Return"])?;
+        wait("file manager request", || done.try_exists())?;
+        let mut args = vec![
+            "gdbus",
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowItems",
+            &item,
+            "",
+        ];
+        if fallback {
+            args.extend(["xdg-open", folder.as_str()]);
+        }
+        assert_eq!(fs::read_to_string(calls)?, args.join("\n") + "\n");
+        window.quit()?;
+    }
     Ok(())
 }
 
