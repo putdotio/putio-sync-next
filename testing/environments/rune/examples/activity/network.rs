@@ -8,6 +8,8 @@ const DEFAULT: u32 = 1_048_576;
 #[derive(Default)]
 pub(crate) struct Network {
     source: Option<(u64, u64)>,
+    folder: Option<String>,
+    inherit: bool,
     value: TextEdit,
     pub(crate) saving: bool,
     pub(crate) offline: bool,
@@ -35,9 +37,17 @@ impl Network {
             "Waiting for Sync"
         } else if self.stale {
             "Settings changed"
+        } else if self.folder.is_some() {
+            "Folder Limit"
         } else {
             "Network"
         })
+    }
+
+    pub(crate) fn lost_selection(&mut self) {
+        if self.folder.is_some() {
+            self.source = None;
+        }
     }
 
     pub(crate) fn observe(&mut self, next: &Activity) {
@@ -83,7 +93,10 @@ impl Network {
     fn check_receipt(&mut self, next: &Activity, tx: &mut Tx) {
         let receipt = self.receipt.take();
         let Activity::Folders {
-            revision, limit, ..
+            revision,
+            limit,
+            pairs,
+            ..
         } = next
         else {
             self.failed = true;
@@ -92,7 +105,13 @@ impl Network {
         if !self.open() {
             return;
         }
-        if receipt == Some((*revision, *limit)) && self.limit() == Some(*limit) {
+        let confirmed = match &self.folder {
+            None => self.limit() == Some(*limit),
+            Some(name) => pairs
+                .iter()
+                .any(|p| p.name == *name && p.download_limit_kib == self.limit()),
+        };
+        if receipt == Some((*revision, *limit)) && confirmed {
             *self = Self::default();
             tx.blur();
         } else {
@@ -125,6 +144,39 @@ impl Window {
         tx.set_title("put.io Sync · Network");
     }
 
+    fn edit_folder(&mut self, tx: &mut Tx) {
+        let Activity::Folders {
+            account,
+            revision,
+            limit,
+            pairs,
+            ..
+        } = &self.activity
+        else {
+            return;
+        };
+        if self.pending
+            || self.network.offline
+            || self.network.stale
+            || self.network.folder.is_some()
+            || self.network.limit() != Some(*limit)
+            || self.network.source != Some((*account, *revision))
+        {
+            return;
+        }
+        let pair = &pairs[self.index];
+        self.network.folder = Some(pair.name.clone());
+        self.network.inherit = pair.download_limit_kib.is_none();
+        self.network.value = TextEdit::new(
+            pair.download_limit_kib
+                .map(|k| k.to_string())
+                .unwrap_or_default(),
+        );
+        self.network.failed = false;
+        tx.blur();
+        self.update_title(tx);
+    }
+
     pub(crate) fn cancel_network(&mut self, tx: &mut Tx) {
         if self.pending {
             return;
@@ -153,12 +205,10 @@ impl Window {
             account,
             revision,
             limit,
+            pairs,
             ..
         } = &self.activity
         else {
-            return;
-        };
-        let Some(kib) = self.network.limit() else {
             return;
         };
         if self.pending
@@ -168,18 +218,37 @@ impl Window {
         {
             return;
         }
-        if kib == *limit {
-            self.cancel_network(tx);
-            return;
-        }
-        self.pending = self.commands.as_ref().is_some_and(|sender| {
-            sender
-                .try_send(Command::SetLimit {
-                    revision: *revision,
-                    kib,
-                })
-                .is_ok()
-        });
+        let kib = self.network.limit();
+        let command = if let Some(name) = &self.network.folder {
+            let pair = &pairs[self.index];
+            if *name != pair.name || (kib.is_none() && !self.network.inherit) {
+                return;
+            }
+            if kib == pair.download_limit_kib {
+                self.cancel_network(tx);
+                return;
+            }
+            Command::SetFolderLimit {
+                account: *account,
+                revision: *revision,
+                name: name.clone(),
+                kib,
+            }
+        } else {
+            let Some(kib) = kib else { return };
+            if kib == *limit {
+                self.cancel_network(tx);
+                return;
+            }
+            Command::SetLimit {
+                revision: *revision,
+                kib,
+            }
+        };
+        self.pending = self
+            .commands
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(command).is_ok());
         self.network.saving = self.pending;
         self.network.failed = !self.pending;
         tx.blur();
@@ -188,6 +257,140 @@ impl Window {
 
 fn effective(shared: u32, folder: Option<u32>) -> u32 {
     shared.min(folder.unwrap_or(DEFAULT))
+}
+
+#[test]
+fn a_stale_folder_edit_cannot_reach_the_worker_or_follow_a_new_binding() {
+    use super::super::{Update, poll, tests::films};
+    use std::sync::mpsc::sync_channel;
+    let folders = |revision, remote| Activity::Folders {
+        account: 7,
+        revision,
+        limit: 1024,
+        pairs: vec![
+            films(),
+            Pair {
+                name: "Reefs".into(),
+                local: "/media/Reefs".into(),
+                remote,
+                ..films()
+            },
+        ],
+        files: vec![],
+        warning: None,
+    };
+    let (send, commands) = sync_channel(1);
+    let (publish, updates) = sync_channel(1);
+    let mut w = Window {
+        activity: folders(1, 3),
+        index: 1,
+        commands: Some(send),
+        updates: Some(updates),
+        ..Window::default()
+    };
+    let mut tx = Tx::default();
+    w.open_network(&mut tx);
+    w.edit_folder(&mut tx);
+    w.network.value = TextEdit::new("256");
+    w.network.inherit = false;
+    let update = |activity| {
+        publish
+            .send(Update {
+                activity,
+                sampled: std::time::Instant::now(),
+                reply: None,
+            })
+            .unwrap()
+    };
+    update(folders(2, 3));
+    assert!(poll(&mut w, 0.0, &mut tx));
+    assert_eq!(w.network.title(), Some("Settings changed"));
+    w.save_network(&mut tx);
+    assert!(commands.try_recv().is_err());
+    update(folders(3, 4));
+    assert!(poll(&mut w, 0.0, &mut tx));
+    assert!(!w.network.open());
+    assert_eq!(w.index, 0);
+
+    // A second rebind happens after the daemon accepts Save but before the next read.
+    w.index = 1;
+    w.open_network(&mut tx);
+    w.edit_folder(&mut tx);
+    w.network.value = TextEdit::new("256");
+    w.network.inherit = false;
+    w.save_network(&mut tx);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::SetFolderLimit {
+            revision: 3,
+            kib: Some(256),
+            ..
+        })
+    ));
+    publish
+        .send(Update {
+            activity: Activity::Offline,
+            sampled: std::time::Instant::now(),
+            reply: Some(Ok(Snapshot {
+                account: Some(7),
+                revision: 4,
+                download_limit_kib: 1024,
+                ..super::super::tests::snapshot()
+            })),
+        })
+        .unwrap();
+    assert!(poll(&mut w, 0.0, &mut tx));
+    assert_eq!(w.network.title(), Some("Waiting for Sync"));
+    update(folders(5, 5));
+    assert!(poll(&mut w, 0.0, &mut tx));
+    assert!(!w.network.open());
+    assert_eq!(w.index, 0);
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn a_folder_receipt_requires_the_saved_override_even_under_a_lower_shared_cap() {
+    use super::super::tests::{films, snapshot};
+    for (saved, actual) in [
+        (Some(512), Some(512)),
+        (Some(512), None),
+        (None, Some(512)),
+        (None, None),
+    ] {
+        let mut editor = Network {
+            source: Some((7, 1)),
+            folder: Some(films().name),
+            value: TextEdit::new(if saved.is_some() { "512" } else { "" }),
+            inherit: saved.is_none(),
+            saving: true,
+            ..Network::default()
+        };
+        let mut tx = Tx::default();
+        let receipt = Snapshot {
+            account: Some(7),
+            revision: 2,
+            download_limit_kib: 128,
+            ..snapshot()
+        };
+        editor.confirm(&Activity::Offline, Ok(receipt), &mut tx);
+        let next = Activity::Folders {
+            account: 7,
+            revision: 2,
+            limit: 128,
+            pairs: vec![Pair {
+                download_limit_kib: actual,
+                ..films()
+            }],
+            files: vec![],
+            warning: None,
+        };
+        editor.observe(&next);
+        editor.reconnected(&next, &mut tx);
+        assert_eq!(
+            editor.title(),
+            (saved != actual).then_some("Settings changed")
+        );
+    }
 }
 
 #[test]
@@ -320,6 +523,18 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
         unreachable!()
     };
     let effective = effective(*current, folder);
+    let editing = n.folder.is_some();
+    let invalid = limit.is_none() && !n.inherit;
+    let unchanged = if editing {
+        limit == folder && !invalid
+    } else {
+        limit == Some(*current)
+    };
+    let caption = if editing {
+        "Folder download limit"
+    } else {
+        "Shared download limit"
+    };
     let line = |title: &str| {
         row()
             .h(44.0)
@@ -329,8 +544,20 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
     };
     let divider = || el().h(1.0).fill(pick(0xe4e4e6, 0x505052));
     let field = text_input(&n.value, TextStyle::new(13.0, 400.0))
-        .key("shared-limit")
-        .label("Shared download limit in KiB/s")
+        .key(if editing {
+            "folder-limit"
+        } else {
+            "shared-limit"
+        })
+        .label(format!("{caption} in KiB/s"))
+        .placeholder(
+            if n.inherit {
+                current.to_string()
+            } else {
+                String::new()
+            },
+            secondary,
+        )
         .single_line()
         .align(rune::Align::End)
         .align_y(rune::Align::Center)
@@ -352,33 +579,56 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
             }
             false
         })
-        .on_input_change(|w: &mut Window, _| w.network.failed = false)
+        .on_input_change(|w: &mut Window, _| {
+            w.network.failed = false;
+            w.network.inherit = false;
+        })
         .on_submit(Window::save_network);
+    let other = if editing {
+        line("Shared download limit").child(label(format!("{current} KiB/s"), 13.0, 400.0, ink))
+    } else {
+        let disabled = locked || n.offline || !unchanged;
+        let value = folder.map_or_else(
+            || "Uses shared limit".into(),
+            |k| format!("Folder limit: {k} KiB/s"),
+        );
+        line(&pair.name).child(
+            button(
+                "edit-folder-limit",
+                "Edit folder limit",
+                Window::edit_folder,
+            )
+            .label(format!("Edit folder limit for {}: {value}", pair.name))
+            .h(32.0)
+            .disabled(disabled)
+            .child(
+                label(
+                    format!("{value}  ›"),
+                    13.0,
+                    510.0,
+                    if disabled { secondary } else { t.link },
+                )
+                .a11y_hidden(),
+            ),
+        )
+    };
     let rows = col()
         .radius(10.0)
         .px(12.0)
         .fill(pick(0xfdfdfe, 0x353537))
         .border(1.0, pick(0xdedee1, 0x505052))
         .child(
-            line("Shared download limit")
+            line(caption)
                 .child(field)
                 .child(label("KiB/s", 13.0, 400.0, ink)),
         )
         .child(divider())
-        .child(line(&pair.name).child(label(
-            folder.map_or_else(
-                || "Uses shared limit".into(),
-                |k| format!("Folder limit: {k} KiB/s"),
-            ),
-            13.0,
-            400.0,
-            ink,
-        )))
+        .child(other)
         .child(divider())
         .child(
             line(if n.offline {
                 "Last known limit"
-            } else if limit == Some(*current) {
+            } else if unchanged {
                 "Effective limit"
             } else {
                 "Current effective limit"
@@ -391,8 +641,14 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
         "Settings changed. Cancel and reopen Network to review the current limit."
     } else if n.failed {
         "Couldn’t confirm the limit. Check the current settings before trying again."
-    } else if limit.is_none() {
+    } else if invalid {
         "Enter a whole number from 1 to 1048576 KiB/s."
+    } else if n.inherit && folder.is_some() {
+        "Save to use the shared limit for this folder."
+    } else if n.inherit {
+        "Using the shared limit. Enter a number to set a limit for this folder."
+    } else if editing {
+        "This limit applies only to this folder. A lower shared limit still applies."
     } else {
         "All folders share this speed. A lower folder limit still applies."
     };
@@ -416,10 +672,19 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
         .center_y()
         .child(action(
             "default",
-            "Restore Default",
+            if editing {
+                "Use Shared Limit"
+            } else {
+                "Restore Default"
+            },
             |w, _| {
                 if !w.pending && !w.network.stale && w.network.receipt.is_none() {
-                    w.network.value = TextEdit::new(DEFAULT.to_string());
+                    w.network.inherit = w.network.folder.is_some();
+                    w.network.value = if w.network.inherit {
+                        TextEdit::default()
+                    } else {
+                        TextEdit::new(DEFAULT.to_string())
+                    };
                     w.network.failed = false;
                 }
             },
@@ -438,22 +703,21 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
             "save",
             if n.saving { "Saving…" } else { "Save" },
             Window::save_network,
-            locked || limit.is_none() || n.offline,
+            locked || invalid || n.offline,
             true,
         ));
     col()
         .key("network-pane")
         .fill(t.chrome)
         .px(24.0)
-        .child(
-            row()
-                .h(46.0)
-                .center()
-                .window_drag()
-                .child(label("Network", 14.0, 590.0, ink)),
-        )
+        .child(row().h(46.0).center().window_drag().child(label(
+            if editing { "Folder Limit" } else { "Network" },
+            14.0,
+            590.0,
+            ink,
+        )))
         .child(el().h(12.0))
-        .child(label("Downloads", 13.0, 590.0, ink).h(17.0))
+        .child(label(n.folder.as_deref().unwrap_or("Downloads"), 13.0, 590.0, ink).h(17.0))
         .child(el().h(7.0))
         .child(rows)
         .child(el().h(7.0))
