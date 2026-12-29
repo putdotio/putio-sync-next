@@ -312,6 +312,59 @@ fn desktop_starts_the_first_download_only_after_confirmation() -> io::Result<()>
 
 #[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn a_limit_change_keeps_choices_and_a_keyboard_preview_accepts_the_first_click() -> io::Result<()> {
+    let mut library = Library::new(366);
+    let remote = library.folder(0, "Films");
+    let file = library.file(remote, "dive.mkv", 32_768);
+    let expected = library.bytes(file)?;
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("screenings")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let window = Window::open(&lab, Some(&local))?;
+    window.title("Choose folders")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose on put.io")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose folders")?;
+    window.keys(&["ctrl+Return"])?;
+    window.title("Confirm folders")?;
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    daemon.call(Command::SetLimit { revision, kib: 512 })?;
+    window.title("Choose folders")?;
+    assert!(
+        daemon
+            .call(Command::Snapshot)?
+            .folders
+            .unwrap()
+            .pairs
+            .is_empty()
+    );
+    window.keys(&["ctrl+Return"])?;
+    window.title("Confirm folders")?;
+    window.xdotool(&[
+        "mousemove",
+        "--window",
+        &window.id,
+        "499",
+        "357",
+        "click",
+        "1",
+    ])?;
+    wait("first click starts the selected download", || {
+        local.join("dive.mkv").try_exists()
+    })?;
+    let snapshot = daemon.call(Command::Snapshot)?;
+    assert_eq!(snapshot.download_limit_kib, 512);
+    let folders = snapshot.folders.unwrap();
+    assert_eq!(folders.pairs[0].remote, remote);
+    assert_eq!(folders.pairs[0].local, local);
+    assert!(fs::read(local.join("dive.mkv"))? == expected);
+    window.quit()
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn another_client_can_finish_setup_while_desktop_reviews_the_root() -> io::Result<()> {
     let mut library = Library::new(365);
     library.file(0, "at-root.mkv", 32_768);

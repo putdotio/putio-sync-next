@@ -68,13 +68,13 @@ fn choices(t: &Palette, s: &Window) -> El {
             w.browse(0, None)
         }));
         second = second.child(action(t, "local", "Choose…", false, |w, tx| {
-            let Activity::Empty { account, revision } = w.activity else {
+            let Activity::Empty { account, .. } = w.activity else {
                 return;
             };
             tx.open_folder(
                 FileDialogOptions::default(),
                 move |w: &mut Window, answer, _| {
-                    if w.activity != (Activity::Empty { account, revision })
+                    if !matches!(w.activity, Activity::Empty { account: current, .. } if current == account)
                         || w.pending
                         || !matches!(w.draft.page, Page::Choose)
                     {
@@ -290,7 +290,9 @@ pub(super) fn view(s: &Window, t: &Palette) -> El {
     let back = || action(t, "back", "Back", false, |w, tx| w.choose(tx));
     let (content, step) = match &s.draft.page {
         Page::Choose => {
-            right = action(t, "continue", "Continue", true, |w, _| w.preview());
+            right = action(t, "continue", "Continue", true, |w, tx| {
+                w.preview(tx.press_clicks() > 0)
+            });
             (choices(t, s), 1)
         }
         Page::Browse { .. } => {

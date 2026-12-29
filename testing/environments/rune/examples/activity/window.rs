@@ -162,13 +162,19 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
         }
         _ => 0,
     };
-    if matches!(window.activity, Activity::Empty { .. }) && next != window.activity {
-        window.draft = Draft::default();
+    if let Activity::Empty { account, .. } = window.activity {
+        if matches!(next, Activity::Empty { account: new, .. } if account == new) {
+            if next != window.activity {
+                window.draft.settings_changed();
+            }
+        } else {
+            window.draft = Draft::default();
+        }
     }
     if let Some(result) = reply {
         window.pending = false;
         if let Activity::Empty { account, revision } = next {
-            if next == window.activity {
+            if matches!(window.activity, Activity::Empty { account: old, .. } if account == old) {
                 window.draft.receive(account, revision, result);
             }
         } else {

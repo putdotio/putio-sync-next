@@ -12,12 +12,12 @@ pub(super) enum Page {
         choices: Vec<(u64, PathBuf)>,
         next: Option<(u64, u64)>,
     },
-    Confirm(Box<Addition>, std::time::Instant),
+    Confirm(Box<Addition>, Option<std::time::Instant>),
 }
 
 enum Request {
     Browse(u64),
-    Preview(u64),
+    Preview { id: u64, pointer: bool },
     Apply,
 }
 
@@ -44,6 +44,13 @@ impl Default for Draft {
 }
 
 impl Draft {
+    pub fn settings_changed(&mut self) {
+        if matches!(self.page, Page::Confirm(..)) {
+            self.page = Page::Choose;
+            self.error = Some("Sync settings changed. Review the folders again.".into());
+        }
+    }
+
     pub fn title(&self) -> &'static str {
         match self.page {
             Page::Choose => "Choose folders",
@@ -87,16 +94,30 @@ impl Draft {
                     next: folders.next,
                 };
             }
-            (Request::Preview(id), Some(Answer::Add(add)))
+            (Request::Preview { id, pointer }, Some(Answer::Add(add)))
                 if add.remote == id && !add.token.is_empty() =>
             {
-                self.page = Page::Confirm(Box::new(add), std::time::Instant::now());
+                self.page = Page::Confirm(Box::new(add), pointer.then(std::time::Instant::now));
             }
             _ => {
                 self.error = Some("Sync couldn’t confirm these folders. Review them again.".into())
             }
         }
     }
+}
+
+// A new control under the pointer can start its own click count.
+fn repeats_continue(clicks: u32, since_pointer_preview: Option<f64>, interval: f64) -> bool {
+    clicks > 1 || (clicks == 1 && since_pointer_preview.is_some_and(|age| age < interval))
+}
+
+#[test]
+fn only_a_pointer_preview_can_swallow_the_first_click() {
+    assert!(!repeats_continue(1, None, 0.5));
+    assert!(repeats_continue(1, Some(0.0), 0.5));
+    assert!(!repeats_continue(1, Some(0.5), 0.5));
+    assert!(repeats_continue(2, Some(0.6), 0.5));
+    assert!(!repeats_continue(0, Some(0.0), 0.5));
 }
 
 impl Window {
@@ -137,7 +158,7 @@ impl Window {
         }
     }
 
-    pub(super) fn preview(&mut self) {
+    pub(super) fn preview(&mut self, pointer: bool) {
         if self.pending || !matches!(self.draft.page, Page::Choose) {
             return;
         }
@@ -154,7 +175,7 @@ impl Window {
                 remote: *id,
                 local: local.clone(),
             },
-            Request::Preview(*id),
+            Request::Preview { id: *id, pointer },
         );
     }
 
@@ -165,11 +186,11 @@ impl Window {
         let Page::Confirm(add, shown) = &self.draft.page else {
             return;
         };
-        // A new control under the pointer can start its own click count.
-        if tx.press_clicks() > 1
-            || (tx.press_clicks() == 1
-                && shown.elapsed().as_secs_f64() < tx.double_click_interval())
-        {
+        if repeats_continue(
+            tx.press_clicks(),
+            shown.map(|at| at.elapsed().as_secs_f64()),
+            tx.double_click_interval(),
+        ) {
             return;
         }
         if add.fits {
@@ -189,7 +210,7 @@ impl Window {
         }
         if event.key == Key::Enter && event.mods.cmd {
             // A held Continue shortcut must never accept a preview that just arrived.
-            self.preview();
+            self.preview(false);
             return true;
         }
         false
