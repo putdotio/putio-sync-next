@@ -4,13 +4,20 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::Duration;
 use sync_client::{Command, Mode, Pair, Snapshot, State, call};
 
+#[path = "onboarding.rs"]
+mod onboarding;
 #[path = "view.rs"]
 mod view;
+use onboarding::Draft;
 
 const SIZE: (f32, f32) = (564.0, 386.0);
 
 #[derive(PartialEq)]
 enum Activity {
+    Empty {
+        account: u64,
+        revision: u64,
+    },
     Message(&'static str),
     Stopped(Option<String>),
     Folders {
@@ -33,7 +40,10 @@ fn activity(snapshot: Snapshot) -> Activity {
         return Activity::Message("Waiting for folder information");
     };
     if folders.pairs.is_empty() {
-        return Activity::Message("No folders paired");
+        return Activity::Empty {
+            account,
+            revision: snapshot.revision,
+        };
     }
     Activity::Folders {
         account,
@@ -54,12 +64,18 @@ fn read(profile: &Path) -> Activity {
     }
 }
 
+struct Update {
+    activity: Activity,
+    reply: Option<std::io::Result<Snapshot>>,
+}
+
 struct Window {
+    draft: Draft,
     filter: view::Filter,
     activity: Activity,
     index: usize,
     commands: Option<SyncSender<Command>>,
-    updates: Option<Receiver<(Activity, Option<bool>)>>,
+    updates: Option<Receiver<Update>>,
     pending: bool,
     failed: bool,
 }
@@ -67,6 +83,7 @@ struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
+            draft: Draft::default(),
             filter: view::Filter::All,
             activity: Activity::Message("Connecting to Sync…"),
             index: 0,
@@ -98,12 +115,18 @@ fn setup(window: &mut Window, wake: rune::Waker) {
     std::thread::spawn(move || {
         let mut reply = None;
         loop {
-            if updates.send((read(&profile), reply)).is_err() {
+            if updates
+                .send(Update {
+                    activity: read(&profile),
+                    reply,
+                })
+                .is_err()
+            {
                 return;
             }
             wake();
             reply = match commands.recv_timeout(Duration::from_secs(1)) {
-                Ok(command) => Some(call(&profile, command).is_ok()),
+                Ok(command) => Some(call(&profile, command)),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
@@ -112,7 +135,11 @@ fn setup(window: &mut Window, wake: rune::Waker) {
 }
 
 fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
-    let Some((next, reply)) = window.updates.as_ref().and_then(|r| r.try_recv().ok()) else {
+    let Some(Update {
+        activity: next,
+        reply,
+    }) = window.updates.as_ref().and_then(|r| r.try_recv().ok())
+    else {
         return false;
     };
     if reply.is_none() && next == window.activity {
@@ -135,13 +162,29 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
         }
         _ => 0,
     };
-    if let Some(ok) = reply {
+    if let Activity::Empty { account, .. } = window.activity {
+        if matches!(next, Activity::Empty { account: new, .. } if account == new) {
+            if next != window.activity {
+                window.draft.settings_changed();
+            }
+        } else {
+            window.draft = Draft::default();
+        }
+    }
+    if let Some(result) = reply {
         window.pending = false;
-        window.failed = !ok;
+        if let Activity::Empty { account, revision } = next {
+            if matches!(window.activity, Activity::Empty { account: old, .. } if account == old) {
+                window.draft.receive(account, revision, result);
+            }
+        } else {
+            window.failed = result.is_err();
+        }
     }
     let title = match &next {
         Activity::Folders { pairs, .. } if pairs.len() == 1 => status(&pairs[0]),
         Activity::Stopped(_) => "Stopped",
+        Activity::Empty { .. } => window.draft.title(),
         _ => "Activity",
     };
     tx.set_title(format!("put.io Sync · {title}"));
@@ -195,10 +238,13 @@ pub fn run() {
         min_size: Some(SIZE),
         setup: Some(setup),
         poll: Some(poll),
-        on_key: Some(|_, event, tx| {
+        on_key: Some(|window, event, tx| {
             if event.key == Key::Command('q') {
                 tx.quit();
                 return true;
+            }
+            if matches!(window.activity, Activity::Empty { .. }) {
+                return window.setup_key(event, tx);
             }
             false
         }),

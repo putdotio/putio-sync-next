@@ -1,19 +1,108 @@
 #![cfg(target_os = "linux")]
 
-use std::path::PathBuf;
-use std::process::Command as Process;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process};
+use std::time::{Duration, Instant};
 use std::{env, fs, io};
 use sync_client::{Command, State};
 use sync_lab::installed::wait;
 use sync_lab::{Lab, Library};
 
-#[test]
-#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
-fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
+fn activity() -> PathBuf {
     assert!(env::var("XAUTHORITY").is_ok_and(|path| path.contains("/xvfb-run.")));
     let view = PathBuf::from(env::var_os("SYNC_LAB_ACTIVITY").expect("set SYNC_LAB_ACTIVITY"));
     assert!(view.is_absolute(), "SYNC_LAB_ACTIVITY must be absolute");
+    view
+}
+
+fn isolated(program: &Path, home: &Path) -> Process {
+    let mut command = Process::new(program);
+    command.env_clear().env("HOME", home).env("LANG", "C.UTF-8");
+    for key in ["PATH", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
+struct Window {
+    child: Child,
+    home: tempfile::TempDir,
+    id: String,
+}
+
+impl Window {
+    fn open(lab: &Lab, destination: Option<&Path>) -> io::Result<Self> {
+        let home = tempfile::tempdir()?;
+        let mut command = isolated(&activity(), home.path());
+        command.env("SYNC_ACTIVITY_PROFILE", lab.profile());
+        if let Some(path) = destination {
+            command.env("SYNC_ACTIVITY_DESTINATION", path);
+        }
+        let mut window = Self {
+            child: command.spawn()?,
+            home,
+            id: String::new(),
+        };
+        window.id = window.xdotool(&[
+            "search",
+            "--sync",
+            "--onlyvisible",
+            "--limit",
+            "1",
+            "--pid",
+            &window.child.id().to_string(),
+        ])?;
+        Ok(window)
+    }
+
+    fn xdotool(&self, args: &[&str]) -> io::Result<String> {
+        let output = isolated(Path::new("timeout"), self.home.path())
+            .args(["15", "xdotool"])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches('\n')
+            .to_owned())
+    }
+
+    fn current_title(&self) -> io::Result<String> {
+        self.xdotool(&["getwindowname", &self.id])
+    }
+
+    fn title(&self, label: &str) -> io::Result<()> {
+        let expected = format!("put.io Sync · {label}");
+        eprintln!("waiting for {expected}");
+        wait(&expected, || Ok(self.current_title()? == expected))
+    }
+
+    fn keys(&self, keys: &[&str]) -> io::Result<()> {
+        let mut args = vec!["windowfocus", "--sync", self.id.as_str(), "key"];
+        args.extend_from_slice(keys);
+        self.xdotool(&args).map(drop)
+    }
+
+    fn quit(mut self) -> io::Result<()> {
+        self.keys(&["ctrl+q"])?;
+        wait("Quit Desktop", || Ok(self.child.try_wait()?.is_some()))?;
+        assert!(self.child.wait()?.success());
+        Ok(())
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
+    let view = activity();
     let name = format!("Reef-{}", std::process::id());
     let mut library = Library::new(364);
     let remote = library.folder(0, "Dive footage");
@@ -48,20 +137,8 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let tree = dir.path().join("activity.json");
         let snap = dir.path().join("activity.png");
-        let mut command = Process::new("timeout");
+        let mut command = isolated(Path::new("timeout"), dir.path());
         command.args(["-k", "5s", "60s"]).arg(&view);
-        command.env_clear().env("HOME", dir.path());
-        for key in [
-            "PATH",
-            "DISPLAY",
-            "XAUTHORITY",
-            "WAYLAND_DISPLAY",
-            "XDG_RUNTIME_DIR",
-        ] {
-            if let Some(value) = env::var_os(key) {
-                command.env(key, value);
-            }
-        }
         let status = command
             .env("SYNC_ACTIVITY_PROFILE", lab.profile())
             .args(["--frames", "120", "--tree"])
@@ -98,61 +175,228 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
     render(State::Downloading, "Downloading")?;
 
     // Keep one real window open through changes from both clients.
-    let mut window = Process::new(&view)
-        .env("SYNC_ACTIVITY_PROFILE", lab.profile())
-        .spawn()?;
-    let pid = window.id().to_string();
-    let found = Process::new("timeout")
-        .args([
-            "15",
-            "xdotool",
-            "search",
-            "--sync",
-            "--onlyvisible",
-            "--pid",
-            &pid,
-        ])
-        .output()?;
-    assert!(found.status.success(), "{found:?}");
-    let id = String::from_utf8(found.stdout).unwrap();
-    let title = |label: &str| -> io::Result<()> {
-        let expected = format!("put.io Sync · {label}");
-        eprintln!("waiting for {expected}");
-        wait(&expected, || {
-            let output = Process::new("xdotool")
-                .args(["getwindowname", id.trim()])
-                .output()?;
-            assert!(output.status.success(), "{output:?}");
-            Ok(String::from_utf8_lossy(&output.stdout).trim() == expected)
-        })
-    };
-    let keys = |keys: &[&str]| -> io::Result<()> {
-        assert!(
-            Process::new("xdotool")
-                .args(["windowfocus", "--sync", id.trim(), "key"])
-                .args(keys)
-                .status()?
-                .success()
-        );
-        Ok(())
-    };
-    title("Downloading")?;
-    keys(&["Tab", "Tab", "Tab", "Tab", "Return"])?;
-    title("Paused")?;
+    let window = Window::open(&lab, None)?;
+    window.title("Downloading")?;
+    window.keys(&["Tab", "Tab", "Tab", "Tab", "Return"])?;
+    window.title("Paused")?;
     assert_eq!(state()?, Some(State::Paused));
-    keys(&["Return"])?;
-    title("Downloading")?;
+    window.keys(&["Return"])?;
+    window.title("Downloading")?;
     assert_eq!(state()?, Some(State::Downloading));
     cli("pause")?;
-    title("Paused")?;
+    window.title("Paused")?;
     cli("resume")?;
-    title("Downloading")?;
-    keys(&["ctrl+q"])?;
-    wait("Quit Desktop", || Ok(window.try_wait()?.is_some()))?;
-    assert!(window.wait()?.success());
+    window.title("Downloading")?;
+    window.quit()?;
     assert_eq!(state()?, Some(State::Downloading));
     lab.cloud.release();
     render(State::UpToDate, "Up to date")?;
     assert!(fs::read(local.join("coral.mkv"))? == expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn desktop_starts_the_first_download_only_after_confirmation() -> io::Result<()> {
+    let mut library = Library::new(364);
+    let remote = library.folder(0, "Films");
+    let file = library.file(remote, "dive.mkv", 1_000_000);
+    let expected = library.bytes(file)?;
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("screenings")?;
+    lab.cloud.hold();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let status = || -> io::Result<serde_json::Value> {
+        let output = Process::new(env!("CARGO_BIN_EXE_lab-cli"))
+            .env_clear()
+            .arg("--profile")
+            .arg(lab.profile())
+            .args(["status", "--json"])
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["signed_in"], true);
+        Ok(report)
+    };
+    let unpaired = || -> io::Result<()> {
+        assert_eq!(status()?["folders"], serde_json::json!([]));
+        assert!(fs::read_dir(&local)?.next().is_none());
+        for request in lab.cloud.take_requests() {
+            assert!(
+                !request.contains("/download"),
+                "download before confirmation"
+            );
+        }
+        Ok(())
+    };
+
+    wait("first folder listing", || {
+        Ok(daemon.call(Command::Snapshot)?.folders.is_some())
+    })?;
+    unpaired()?;
+    let window = Window::open(&lab, Some(&local))?;
+    window.title("Choose folders")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose on put.io")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose folders")?;
+    unpaired()?;
+    let click = || {
+        window.xdotool(&[
+            "mousemove",
+            "--window",
+            &window.id,
+            "499",
+            "357",
+            "click",
+            "1",
+        ])
+    };
+    click()?;
+    window.title("Confirm folders")?;
+    unpaired()?;
+    // Continue and Start Downloads overlap. Force a second click after the
+    // preview arrives, while it could still be part of the first gesture.
+    click()?;
+    // Repeating Continue must never act as Start Downloads.
+    window.keys(&["ctrl+Return"])?;
+    let repeat = Instant::now();
+    wait("confirmation after repeating Continue", || {
+        assert_eq!(window.current_title()?, "put.io Sync · Confirm folders");
+        unpaired()?;
+        Ok(repeat.elapsed() >= Duration::from_millis(500))
+    })?;
+    // The listing changes after the user reads the size. The old token must fail.
+    let extra = lab
+        .cloud
+        .library(|library| library.file(remote, "extra.srt", 512));
+    window.keys(&["Tab", "Tab", "Return"])?;
+    window.title("Choose folders")?;
+    unpaired()?;
+    lab.cloud.library(|library| library.remove(extra))?;
+    window.keys(&["ctrl+Return"])?;
+    window.title("Confirm folders")?;
+    unpaired()?;
+    window.keys(&["Tab", "Tab", "Return"])?;
+    window.title("Downloading")?;
+    wait("held media request", || {
+        Ok(lab
+            .cloud
+            .take_requests()
+            .iter()
+            .any(|line| line.starts_with("GET https://s1.put.io/download/")))
+    })?;
+
+    let report = status()?;
+    let folders = report["folders"].as_array().expect("CLI folders");
+    assert_eq!(folders.len(), 1);
+    let pair = &folders[0];
+    assert_eq!(pair["remote_id"], remote);
+    assert_eq!(pair["local"], local.to_str().unwrap());
+    assert_eq!(pair["mode"], "download");
+    assert_eq!(pair["state"], "downloading");
+    assert!(!local.join("dive.mkv").exists());
+    window.quit()?;
+    let snapshot = daemon.call(Command::Snapshot)?.folders.expect("folders");
+    assert_eq!(pair["name"], snapshot.pairs[0].name);
+    assert_eq!(snapshot.pairs[0].state, Some(State::Downloading));
+    lab.cloud.release();
+    wait("download after quitting Desktop", || {
+        let folders = daemon.call(Command::Snapshot)?.folders.expect("folders");
+        Ok(folders.pairs[0].state == Some(State::UpToDate))
+    })?;
+    assert!(fs::read(local.join("dive.mkv"))? == expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn a_limit_change_keeps_choices_and_a_keyboard_preview_accepts_the_first_click() -> io::Result<()> {
+    let mut library = Library::new(366);
+    let remote = library.folder(0, "Films");
+    let file = library.file(remote, "dive.mkv", 32_768);
+    let expected = library.bytes(file)?;
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("screenings")?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let window = Window::open(&lab, Some(&local))?;
+    window.title("Choose folders")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose on put.io")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose folders")?;
+    window.keys(&["ctrl+Return"])?;
+    window.title("Confirm folders")?;
+    let revision = daemon.call(Command::Snapshot)?.revision;
+    daemon.call(Command::SetLimit { revision, kib: 512 })?;
+    window.title("Choose folders")?;
+    assert!(
+        daemon
+            .call(Command::Snapshot)?
+            .folders
+            .unwrap()
+            .pairs
+            .is_empty()
+    );
+    window.keys(&["ctrl+Return"])?;
+    window.title("Confirm folders")?;
+    window.xdotool(&[
+        "mousemove",
+        "--window",
+        &window.id,
+        "499",
+        "357",
+        "click",
+        "1",
+    ])?;
+    wait("first click starts the selected download", || {
+        local.join("dive.mkv").try_exists()
+    })?;
+    let snapshot = daemon.call(Command::Snapshot)?;
+    assert_eq!(snapshot.download_limit_kib, 512);
+    let folders = snapshot.folders.unwrap();
+    assert_eq!(folders.pairs[0].remote, remote);
+    assert_eq!(folders.pairs[0].local, local);
+    assert!(fs::read(local.join("dive.mkv"))? == expected);
+    window.quit()
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn another_client_can_finish_setup_while_desktop_reviews_the_root() -> io::Result<()> {
+    let mut library = Library::new(365);
+    library.file(0, "at-root.mkv", 32_768);
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let desktop = lab.local("desktop")?;
+    let other = lab.local("other")?;
+    lab.cloud.hold();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    let window = Window::open(&lab, Some(&desktop))?;
+    window.title("Choose folders")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose on put.io")?;
+    window.keys(&["Tab", "Return"])?;
+    window.title("Choose folders")?;
+    window.keys(&["ctrl+Return"])?;
+    window.title("Confirm folders")?;
+    assert!(
+        daemon
+            .call(Command::Snapshot)?
+            .folders
+            .unwrap()
+            .pairs
+            .is_empty()
+    );
+    daemon.pair("root", &other, 0)?;
+    window.title("Downloading")?;
+    window.quit()?;
+    lab.cloud.release();
+    wait("the other destination receives the file", || {
+        Ok(other.join("at-root.mkv").exists())
+    })?;
+    assert!(fs::read_dir(desktop)?.next().is_none());
     Ok(())
 }
