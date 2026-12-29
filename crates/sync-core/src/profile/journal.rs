@@ -2096,7 +2096,7 @@ impl Journal {
             Deadlines::check_running(&tx)?;
             Deadlines::check_api(&tx)?;
         }
-        if insert && matches!(op.outcome, Outcome::Intent) {
+        if insert && matches!(op.outcome, Outcome::Intent | Outcome::Cancelled) {
             Self::check_claims(&tx, op, &key, Reservation::Stage)?;
         } else if op.claimed() {
             let reservation =

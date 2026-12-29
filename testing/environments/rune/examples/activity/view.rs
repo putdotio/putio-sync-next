@@ -10,6 +10,11 @@ const REVEAL: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="6.5" cy="6.5" r="5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="m10 10 4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 };
+const CANCEL: Icon = Icon {
+    name: "cancel-download",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m5.7 5.7 4.6 4.6m0-4.6-4.6 4.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
 const FOLDER: Icon = Icon {
     name: "folder",
     view: 256.0,
@@ -225,7 +230,14 @@ fn fraction(received: u64, total: u64) -> Option<f32> {
     Some(received as f32 / total as f32)
 }
 
-fn file_row(t: &Palette, file: &ActivityFile, estimate: Option<String>, reveal_failed: bool) -> El {
+fn file_row(
+    t: &Palette,
+    file: &ActivityFile,
+    estimate: Option<String>,
+    reveal_failed: bool,
+    account: u64,
+    revision: u64,
+) -> El {
     let extension = file
         .path
         .extension()
@@ -237,6 +249,58 @@ fn file_row(t: &Palette, file: &ActivityFile, estimate: Option<String>, reveal_f
         _ => &DOCUMENT,
     };
     let name = file.path.to_string_lossy();
+    let cancel = file.cancel.clone().map(|token| {
+        let pair = file.pair.clone();
+        button("cancel-download", "Cancel download", move |w, tx| {
+            if w.pending
+                || tx.press_clicks() > 1
+                || w.last_cancel.is_some_and(|last| {
+                    tx.press_clicks() > 0
+                        && last.elapsed().as_secs_f64() < tx.double_click_interval()
+                })
+            {
+                return;
+            }
+            let Activity::Folders {
+                account: active,
+                revision: current,
+                pairs,
+                files,
+                ..
+            } = &w.activity
+            else {
+                return;
+            };
+            if *active != account
+                || *current != revision
+                || pairs[w.index].name != pair
+                || !files
+                    .iter()
+                    .any(|f| f.pair == pair && f.cancel.as_ref() == Some(&token))
+            {
+                return;
+            }
+            w.last_cancel = Some(std::time::Instant::now());
+            w.pending = w.commands.as_ref().is_some_and(|sender| {
+                sender
+                    .try_send(Command::CancelDownload {
+                        account,
+                        revision,
+                        name: pair.clone(),
+                        token: token.clone(),
+                    })
+                    .is_ok()
+            });
+            w.failed = !w.pending;
+            if w.pending {
+                // The next download may move under this control after a refresh.
+                tx.blur();
+            }
+        })
+        .label(format!("Cancel download of {name}"))
+        .h(26.0)
+        .child(icon(&CANCEL, 16.0).color(t.reveal).a11y_hidden())
+    });
     match file.state {
         ActivityState::Downloading { received, total } => {
             let amount = format!("{} of {}", bytes(received), bytes(total));
@@ -247,7 +311,7 @@ fn file_row(t: &Palette, file: &ActivityFile, estimate: Option<String>, reveal_f
                 &amount,
                 estimate.as_deref().unwrap_or("Downloading"),
                 fraction(received, total),
-                None,
+                cancel,
             )
         }
         ActivityState::Waiting { total } => item(
@@ -257,7 +321,7 @@ fn file_row(t: &Palette, file: &ActivityFile, estimate: Option<String>, reveal_f
             "Waiting to download",
             &bytes(total),
             None,
-            None,
+            cancel,
         ),
         ActivityState::Downloaded => {
             let target = file.clone();
@@ -366,9 +430,17 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
             if s.filter == Filter::Progress && file.state == ActivityState::Downloaded {
                 continue;
             }
+            let failed = matches!(&s.reveal, Some(super::transfer::Reveal::Failed { path, .. }) if *path == file.path);
             list = list.child(
-                file_row(&t, file, s.rates.remaining(i, file), matches!(&s.reveal, Some(super::transfer::Reveal::Failed { path, .. }) if *path == file.path))
-                    .key(format!("file:{}", file.path.display())),
+                file_row(
+                    &t,
+                    file,
+                    s.rates.remaining(i, file),
+                    failed,
+                    account,
+                    revision,
+                )
+                .key(format!("file:{}", file.path.display())),
             );
             displayed = true;
         }

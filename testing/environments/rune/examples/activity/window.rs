@@ -76,6 +76,7 @@ struct Update {
 }
 
 struct Window {
+    last_cancel: Option<Instant>,
     sampled: Option<Instant>,
     rates: transfer::Rates,
     reveal: Option<transfer::Reveal>,
@@ -93,6 +94,7 @@ struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
+            last_cancel: None,
             sampled: None,
             rates: transfer::Rates::default(),
             reveal: None,

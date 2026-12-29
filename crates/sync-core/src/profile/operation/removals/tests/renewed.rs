@@ -113,6 +113,139 @@ fn synced() -> io::Result<Pair> {
 }
 
 #[test]
+fn queued_cancellation_records_one_decision_without_creating_parents() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = folder([90, 91], &[OLD])?;
+    assert_eq!(pair.survey()?, [Next::Download(2)]);
+    let source = pair.source()?;
+    let before = pair.profile.runtime()?.0;
+    pair.profile.cancel_queued_download(&source, "films", 2)?;
+    assert_eq!(pair.profile.runtime()?.0, before + 1);
+    let op = pair.profile.latest(7)?.expect("cancelled download");
+    assert_eq!(op.outcome, Outcome::Cancelled);
+    assert_eq!(op.local_path(), PathBuf::from("Shows/Old/a"));
+    assert_eq!(op.version(), Version::of(b"old"));
+    assert_eq!(op.reserved(), 0);
+    assert!(!pair.local.join("Shows").try_exists()?);
+
+    let mut pair = pair.reopen()?;
+    pair.catalog = folder([92, 93], &[(3, "a", b"old")])?;
+    assert!(pair.survey()?.is_empty());
+    pair.restore(3)?;
+    assert_eq!(pair.survey()?, [Next::Download(3)]);
+    let source = pair.source()?;
+    pair.profile.cancel_queued_download(&source, "films", 3)?;
+    let mut pair = pair.reopen()?;
+    assert!(pair.survey()?.is_empty());
+    assert!(!pair.local.join("Shows").try_exists()?);
+    pair.catalog = folder([92, 93], &[NEW])?;
+    assert_eq!(pair.survey()?, [Next::Download(3)]);
+    Ok(())
+}
+
+#[test]
+fn a_final_queued_cancellation_survives_a_directory_sync_error() -> io::Result<()> {
+    use crate::profile::journal::tests::directory_sync::{fail, failed};
+
+    let mut pair = Pair::new(&[OLD])?;
+    let source = pair.source()?;
+    let result = fail(|| pair.profile.cancel_queued_download(&source, "films", 2));
+    assert!(failed(&result.unwrap_err()));
+    assert_eq!(pair.profile.journal.audit()?, (0, vec![Outcome::Cancelled]));
+    assert!(pair.survey()?.is_empty());
+    assert!(pair.reopen()?.survey()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn queued_cancellation_keeps_the_original_of_an_update() -> io::Result<()> {
+    let mut pair = synced()?;
+    pair.catalog = listing(&[NEW])?;
+    assert_eq!(pair.survey()?, [Next::Download(3)]);
+    let source = pair.source()?;
+    pair.profile.cancel_queued_download(&source, "films", 3)?;
+    let op = pair.profile.latest(7)?.expect("cancelled update");
+    assert!(
+        matches!(op.change, Change::Replace(old) if old.content.version == Version::of(b"old"))
+    );
+    let mut pair = pair.reopen()?;
+    assert_eq!(pair.found("")?, holds("a", b"old"));
+    assert_eq!(pair.plan()?, [item("a", 3, Action::CancelledUpdate)]);
+    pair.restore(3)?;
+    assert_eq!(pair.catch_up(&[NEW])?, [3]);
+    Ok(())
+}
+
+#[test]
+fn queued_cancellation_respects_a_pending_name_in_a_vanished_folder() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = folder([90, 91], &[OLD])?;
+    let request = pair.request(2)?;
+    std::fs::remove_dir_all(pair.local.join("Shows"))?;
+    pair.catalog = folder([92, 93], &[NEW])?;
+    let source = pair.source()?;
+    let error = pair
+        .profile
+        .cancel_queued_download(&source, "films", 3)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        pair.profile.operation(7, &request)?.outcome,
+        Outcome::Intent
+    );
+    assert!(!pair.local.join("Shows").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn queued_cancellation_respects_a_pending_name_in_a_recreated_folder() -> io::Result<()> {
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = folder([90, 91], &[OLD])?;
+    let request = pair.request(2)?;
+    // Keep the original directory alive so the replacement cannot reuse its inode.
+    let path = pair.local.join("Shows/Old");
+    std::fs::rename(&path, pair.local.join("Shows/Previous"))?;
+    std::fs::create_dir(&path)?;
+    pair.catalog = folder([92, 93], &[NEW])?;
+    let source = pair.source()?;
+    let before = pair.profile.runtime()?;
+    let error = pair
+        .profile
+        .cancel_queued_download(&source, "films", 3)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(pair.profile.runtime()?, before);
+    assert_eq!(
+        pair.profile.operation(7, &request)?.outcome,
+        Outcome::Intent
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_cancellation_refuses_a_pending_request_or_a_new_occupant() -> io::Result<()> {
+    let mut pair = Pair::new(&FILES)?;
+    let source = pair.source()?;
+    let request = pair.request(2)?;
+    std::fs::write(pair.local.join("b"), b"user")?;
+    let before = pair.profile.runtime()?;
+    for id in [2, 3] {
+        assert!(
+            pair.profile
+                .cancel_queued_download(&source, "films", id)
+                .is_err()
+        );
+    }
+    assert_eq!(pair.profile.runtime()?, before);
+    assert_eq!(
+        pair.profile.operation(7, &request)?.outcome,
+        Outcome::Intent
+    );
+    assert_eq!(std::fs::read(pair.local.join("b"))?, b"user");
+    Ok(())
+}
+
+#[test]
 fn a_new_id_with_new_bytes_replaces_the_file() -> io::Result<()> {
     for reopen in [false, true] {
         for gap in [false, true] {

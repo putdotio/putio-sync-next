@@ -120,7 +120,7 @@ pub(crate) struct Away {
 }
 
 /// Every local item, and what is known about its content.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Observed {
     items: BTreeSet<u64>,
     /// The size of each file.
@@ -432,7 +432,93 @@ impl Bindings {
     }
 }
 
+impl Below<'_> {
+    fn remote(&self) -> io::Result<Remote> {
+        let kind = if self.excluded {
+            Kind::Reserved
+        } else if self.node.directory {
+            Kind::Directory
+        } else {
+            Kind::File(self.node.version)
+        };
+        Ok(Remote {
+            id: self.id,
+            name: self
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(incomplete)?
+                .into(),
+            kind,
+        })
+    }
+}
+
 impl Settings {
+    /// Plan the siblings of a queued file whose parent does not exist locally. There is
+    /// no directory handle or saved baseline to load for this folder.
+    pub(crate) fn missing_download(
+        &self,
+        catalog: &Catalog,
+        directory: &Directory,
+        id: u64,
+        revision: u64,
+        history: &PairHistory<'_>,
+    ) -> io::Result<(Mapping, [u8; 32])> {
+        let pair = &self.pairs[&directory.pair];
+        let folder = catalog.folder_of(pair.remote, id).ok_or_else(incomplete)?;
+        let filters = Filters::new(&self.exclude, &pair.exclude)?;
+        if !catalog.complete.contains(&pair.remote) || filters.excluded_directory(folder) {
+            return Err(incomplete());
+        }
+        let below = catalog.below(pair.remote, directory.parent, false, &filters)?;
+        let namesakes = namesakes(catalog, &below, &history.installed, &Observed::default());
+        let mut children = below
+            .iter()
+            .map(Below::remote)
+            .collect::<io::Result<Vec<_>>>()?;
+        let remote = Sha256::digest(serde_json::to_vec(&BTreeMap::from([(
+            directory.parent,
+            &children,
+        )]))?)
+        .into();
+        children.retain(|entry| {
+            !matches!(entry.kind, Kind::File(Some(version))
+                if history.removed.get(&entry.id) == Some(&version)
+                    && !history.restoring.contains(&entry.id))
+        });
+        let saved = Baseline::empty(directory.clone())?;
+        let epoch = getrandom::u64().map_err(|_| incomplete())?;
+        let generation = Generation {
+            directory: directory.clone(),
+            revision,
+            baseline: saved.revision,
+            mode: pair.mode,
+            local: epoch,
+            remote: epoch,
+        };
+        let plan = saved
+            .plan_without(
+                &namesakes,
+                &generation,
+                &Observation::Complete(generation.clone(), Vec::new()),
+                &Observation::Complete(generation.clone(), children),
+                room(&pair.local, folder),
+            )
+            .map_err(|_| incomplete())?;
+        let mapping = plan.proposed.get(id).ok_or_else(incomplete)?;
+        if filters.excluded(&folder.join(&mapping.local))
+            || !plan.changes.iter().any(|change| {
+                change.remote == Some(id)
+                    && change.local == mapping.local
+                    && change.action == Action::Download
+            })
+        {
+            return Err(incomplete());
+        }
+        Ok((mapping.clone(), remote))
+    }
+
     pub(super) fn poll<'h>(
         &self,
         catalog: &Catalog,
@@ -681,22 +767,7 @@ impl Settings {
             } else if !item.excluded {
                 files.push(item.id);
             }
-            let kind = if item.excluded {
-                Kind::Reserved
-            } else if node.directory {
-                Kind::Directory
-            } else {
-                Kind::File(node.version)
-            };
-            remotes.entry(parent).or_default().push(Remote {
-                id: item.id,
-                name: path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .ok_or_else(incomplete)?
-                    .into(),
-                kind,
-            });
+            remotes.entry(parent).or_default().push(item.remote()?);
         }
         if pair.mode == Mode::Download && file.is_none() {
             let folders = other_case(missing, &listed, &local);

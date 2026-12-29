@@ -1412,6 +1412,98 @@ fn a_cancelled_restore_can_start_again() -> io::Result<()> {
     Ok(())
 }
 
+fn queued_update() -> io::Result<Pair> {
+    let mut pair = synced()?;
+    let mut files = FILES;
+    files[3].3 = b"newer";
+    pair.catalog = library(&files)?;
+    assert_eq!(pair.survey()?, [Next::Download(5)]);
+    Ok(pair)
+}
+
+#[test]
+fn cancelling_a_queued_update_keeps_the_earlier_bytes_until_restore() -> io::Result<()> {
+    let mut pair = queued_update()?;
+    let source = pair.source()?;
+    pair.profile.cancel_queued_download(&source, "films", 5)?;
+    let mut pair = pair.reopen()?;
+    assert_eq!(pair.survey()?, []);
+    assert_eq!(pair.read("04.mkv"), Some(b"four".to_vec()));
+    assert_eq!(pair.listed()?, (vec![], vec![5]));
+    let plan = pair.profile.plan(&pair.catalog, "films")?;
+    assert_eq!(plan[0].action, Action::CancelledUpdate);
+    pair.restore(5)?;
+    pair.arrives(5, b"newer")?;
+    assert_eq!(pair.read("04.mkv"), Some(b"newer".to_vec()));
+    assert_eq!(pair.listed()?, (vec![], vec![]));
+    Ok(())
+}
+
+#[test]
+fn a_queued_cancellation_only_applies_to_the_selected_version() -> io::Result<()> {
+    let mut pair = queued_update()?;
+    let source = pair.source()?;
+    pair.profile.cancel_queued_download(&source, "films", 5)?;
+    assert_eq!(pair.survey()?, []);
+    let mut files = FILES;
+    files[3].3 = b"other";
+    pair.catalog = library(&files)?;
+    pair.arrives(5, b"other")?;
+    assert_eq!(pair.read("04.mkv"), Some(b"other".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn a_queued_update_that_reverted_cannot_be_cancelled() -> io::Result<()> {
+    let mut pair = queued_update()?;
+    pair.catalog = library(&FILES)?;
+    let source = pair.source()?;
+    assert!(
+        pair.profile
+            .cancel_queued_download(&source, "films", 5)
+            .is_err()
+    );
+    assert_eq!(pair.listed()?, (vec![], vec![]));
+    assert_eq!(pair.read("04.mkv"), Some(b"four".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn a_queued_cancellation_cannot_take_over_a_pending_download() -> io::Result<()> {
+    let mut pair = queued_update()?;
+    let source = pair.source()?;
+    let request = pair.request(5)?;
+    assert!(
+        pair.profile
+            .cancel_queued_download(&source, "films", 5)
+            .is_err()
+    );
+    let mut pair = pair.reopen()?;
+    assert_eq!(pair.survey()?, [Next::Resume(request.clone())]);
+    pair.complete(&request, b"newer")?;
+    assert_eq!(pair.read("04.mkv"), Some(b"newer".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn cancelling_a_queued_restore_leaves_the_file_available_to_restore() -> io::Result<()> {
+    let mut pair = synced()?;
+    pair.delete("04.mkv")?;
+    pair.survey()?;
+    pair.restore(5)?;
+    assert_eq!(pair.survey()?, [Next::Download(5)]);
+    let source = pair.source()?;
+    pair.profile.cancel_queued_download(&source, "films", 5)?;
+    let mut pair = pair.reopen()?;
+    assert_eq!(pair.survey()?, []);
+    assert!(!pair.local.join("04.mkv").try_exists()?);
+    assert_eq!(pair.listed()?, (vec![], vec![5]));
+    pair.restore(5)?;
+    pair.arrives(5, b"four")?;
+    assert_eq!(pair.read("04.mkv"), Some(b"four".to_vec()));
+    Ok(())
+}
+
 #[test]
 fn a_cancelled_update_returns_with_a_restore() -> io::Result<()> {
     for (deleted, reopen) in [(false, false), (false, true), (true, false), (true, true)] {
