@@ -225,7 +225,7 @@ fn fraction(received: u64, total: u64) -> Option<f32> {
     Some(received as f32 / total as f32)
 }
 
-fn file_row(t: &Palette, file: &ActivityFile, estimate: Option<String>) -> El {
+fn file_row(t: &Palette, file: &ActivityFile, estimate: Option<String>, reveal_failed: bool) -> El {
     let extension = file
         .path
         .extension()
@@ -265,7 +265,12 @@ fn file_row(t: &Palette, file: &ActivityFile, estimate: Option<String>) -> El {
                 .label(format!("Reveal {name} in folder"))
                 .h(26.0)
                 .child(icon(&REVEAL, 16.0).color(t.reveal).a11y_hidden());
-            item(t, symbol, &name, "Downloaded", "", None, Some(reveal))
+            let detail = if reveal_failed {
+                "Couldn’t reveal file. Check the sync folder."
+            } else {
+                "Downloaded"
+            };
+            item(t, symbol, &name, detail, "", None, Some(reveal))
         }
     }
 }
@@ -362,7 +367,7 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                 continue;
             }
             list = list.child(
-                file_row(&t, file, s.rates.remaining(i, file))
+                file_row(&t, file, s.rates.remaining(i, file), matches!(&s.reveal, Some(super::transfer::Reveal::Failed { path, .. }) if *path == file.path))
                     .key(format!("file:{}", file.path.display())),
             );
             displayed = true;
@@ -419,9 +424,7 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
         summary.push_str(&format!(" · {}/s", bytes(speed)));
     }
     let mut footer = row().key("footer").px(19.0).h(38.0).gap(14.0).center_y();
-    if s.reveal_failed {
-        summary = "Couldn’t reveal the file. Check the sync folder.".into();
-    } else if displayed || count > 1 {
+    if displayed || count > 1 {
         footer = footer
             .child(label(&pair.name, 12.0, 400.0, t.secondary))
             .child(label("·", 12.0, 400.0, t.secondary));
@@ -431,7 +434,6 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
         footer = footer.child(
             button("next", "Next Folder", move |w, _| {
                 w.reveal = None;
-                w.reveal_failed = false;
                 w.index = (w.index + 1) % count
             })
             .child(label("Next Folder", 12.0, 400.0, t.link)),

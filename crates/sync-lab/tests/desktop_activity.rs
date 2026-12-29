@@ -349,7 +349,7 @@ fn reveal_selects_the_downloaded_file_or_opens_its_parent() -> io::Result<()> {
     let folder = format!("{root}Reef%20%231");
     let item = format!("['{folder}/coral%20%232.mkv']");
 
-    for fallback in [false, true] {
+    for response in ["select", "fail", "stall"] {
         let home = tempfile::tempdir()?;
         let calls = home.path().join("calls");
         let done = home.path().join("done");
@@ -358,7 +358,12 @@ fn reveal_selects_the_downloaded_file_or_opens_its_parent() -> io::Result<()> {
             &gdbus,
             r#"#!/bin/sh
 printf '%s\n' "${0##*/}" "$@" >> "$HOME/calls"
-if [ "${0##*/}" = gdbus ] && [ "$FAIL_GDBUS" = true ]; then exit 1; fi
+if [ "${0##*/}" = gdbus ]; then
+    case "$GDBUS_RESPONSE" in
+        fail) exit 1 ;;
+        stall) exec /bin/sleep 30 ;;
+    esac
+fi
 : > "$HOME/done"
 "#,
         )?;
@@ -368,7 +373,7 @@ if [ "${0##*/}" = gdbus ] && [ "$FAIL_GDBUS" = true ]; then exit 1; fi
         command
             .env("SYNC_ACTIVITY_PROFILE", lab.profile())
             .env("PATH", home.path())
-            .env("FAIL_GDBUS", fallback.to_string());
+            .env("GDBUS_RESPONSE", response);
         let window = Window::launch(command, home)?;
         window.title("Up to date")?;
         assert!(!calls.try_exists()?);
@@ -388,7 +393,7 @@ if [ "${0##*/}" = gdbus ] && [ "$FAIL_GDBUS" = true ]; then exit 1; fi
             "",
         ];
         let folder_url = format!("{folder}/");
-        if fallback {
+        if response != "select" {
             args.extend(["xdg-open", folder_url.as_str()]);
         }
         assert_eq!(fs::read_to_string(calls)?, args.join("\n") + "\n");

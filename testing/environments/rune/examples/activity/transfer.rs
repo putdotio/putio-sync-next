@@ -1,13 +1,31 @@
 use super::{Activity, Window};
 use std::path::{Component, Path};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 use sync_client::{ActivityFile, ActivityState};
 
 #[derive(Default, PartialEq)]
 pub(super) struct Rates(Vec<Option<u64>>);
 
 impl Rates {
+    pub(super) fn expire(
+        &mut self,
+        sampled: Instant,
+        now: Instant,
+        wake: impl FnOnce(Duration),
+    ) -> bool {
+        if !self.0.iter().any(Option::is_some) {
+            return false;
+        }
+        let remaining = Duration::from_secs(3).saturating_sub(now.duration_since(sampled));
+        if remaining.is_zero() {
+            self.0.clear();
+            return true;
+        }
+        wake(remaining);
+        false
+    }
     pub fn between(before: &Activity, after: &Activity, interval: Option<Duration>) -> Self {
         let (
             Activity::Folders {
@@ -188,13 +206,56 @@ mod estimates {
     }
 }
 
+pub(super) enum Reveal {
+    Pending {
+        path: std::path::PathBuf,
+        reply: Receiver<bool>,
+        deadline: Instant,
+    },
+    Failed {
+        path: std::path::PathBuf,
+        until: Instant,
+    },
+}
+
 impl Window {
+    pub(super) fn poll_reveal(&mut self, now: Instant, wake: impl FnOnce(Duration)) -> bool {
+        match &self.reveal {
+            None => return false,
+            Some(Reveal::Failed { until, .. }) if now < *until => {
+                wake(*until - now);
+                return false;
+            }
+            Some(Reveal::Failed { .. }) => self.reveal = None,
+            Some(Reveal::Pending {
+                reply,
+                path,
+                deadline,
+            }) => match reply.try_recv() {
+                Err(TryRecvError::Empty) if now < *deadline => {
+                    wake(Duration::from_millis(100));
+                    return false;
+                }
+                Ok(true) => self.reveal = None,
+                _ => {
+                    let duration = Duration::from_secs(5);
+                    self.reveal = Some(Reveal::Failed {
+                        path: path.clone(),
+                        until: now + duration,
+                    });
+                    wake(duration);
+                }
+            },
+        }
+        true
+    }
+
     pub(super) fn reveal(&mut self, file: &ActivityFile) {
         let Activity::Folders { pairs, files, .. } = &self.activity else {
             return;
         };
         let pair = &pairs[self.index];
-        if self.reveal.is_some()
+        if matches!(self.reveal, Some(Reveal::Pending { .. }))
             || pair.unavailable.is_some()
             || file.pair != pair.name
             || file.state != ActivityState::Downloaded
@@ -205,10 +266,14 @@ impl Window {
         let root = pair.local.clone();
         let path = file.path.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.reveal = Some(rx);
-        self.reveal_failed = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        self.reveal = Some(Reveal::Pending {
+            path: path.clone(),
+            reply: rx,
+            deadline,
+        });
         std::thread::spawn(move || {
-            let _ = tx.send(destination(&root, &path).is_some_and(|path| show(&path)));
+            let _ = tx.send(destination(&root, &path).is_some_and(|path| show(&path, deadline)));
         });
     }
 }
@@ -226,23 +291,81 @@ fn destination(root: &Path, relative: &Path) -> Option<std::path::PathBuf> {
     (path.canonicalize().ok()? == path && path.is_file()).then_some(path)
 }
 
+#[test]
+fn estimates_expire_without_another_snapshot() {
+    let at = Instant::now();
+    let mut rates = Rates(vec![Some(200)]);
+    assert!(
+        !rates.expire(at, at + Duration::from_secs(2), |delay| assert_eq!(
+            delay,
+            Duration::from_secs(1)
+        ))
+    );
+    assert!(rates.expire(at, at + Duration::from_secs(3), |_| panic!()));
+    assert!(rates.0.is_empty());
+}
+
+#[test]
+fn reveal_recovers_from_a_lost_or_stalled_helper() {
+    for disconnected in [false, true] {
+        let (sender, reply) = std::sync::mpsc::channel();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(6);
+        let mut window = Window {
+            reveal: Some(Reveal::Pending {
+                path: "file".into(),
+                reply,
+                deadline,
+            }),
+            ..Window::default()
+        };
+        assert!(!window.poll_reveal(now, |delay| assert!(delay < Duration::from_secs(1))));
+        let failed = if disconnected {
+            drop(sender);
+            now
+        } else {
+            deadline
+        };
+        assert!(window.poll_reveal(failed, |delay| assert_eq!(delay, Duration::from_secs(5))));
+        assert!(matches!(window.reveal, Some(Reveal::Failed { .. })));
+        assert!(window.poll_reveal(failed + Duration::from_secs(5), |_| panic!()));
+        assert!(window.reveal.is_none());
+    }
+}
+
+fn run(command: &mut Command, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn show(path: &Path) -> bool {
-    Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .status()
-        .is_ok_and(|s| s.success())
+fn show(path: &Path, deadline: Instant) -> bool {
+    run(Command::new("/usr/bin/open").arg("-R").arg(path), deadline)
 }
 
 #[cfg(target_os = "linux")]
-fn show(path: &Path) -> bool {
+fn show(path: &Path, deadline: Instant) -> bool {
     let Ok(url) = url::Url::from_file_path(path) else {
         return false;
     };
     let items = format!("['{}']", url.as_str().replace('\'', "%27"));
-    if Command::new("gdbus")
-        .args([
+    if run(
+        Command::new("gdbus").args([
             "call",
             "--session",
             "--dest",
@@ -253,11 +376,14 @@ fn show(path: &Path) -> bool {
             "org.freedesktop.FileManager1.ShowItems",
             &items,
             "",
-        ])
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
+        ]),
+        // Reserve half the request for opening the parent if D-Bus stalls.
+        deadline - Duration::from_secs(3),
+    ) {
         return true;
+    }
+    if !path.is_file() || !path.canonicalize().is_ok_and(|current| current == path) {
+        return false;
     }
     let Some(parent) = path
         .parent()
@@ -265,8 +391,5 @@ fn show(path: &Path) -> bool {
     else {
         return false;
     };
-    Command::new("xdg-open")
-        .arg(parent.as_str())
-        .status()
-        .is_ok_and(|s| s.success())
+    run(Command::new("xdg-open").arg(parent.as_str()), deadline)
 }

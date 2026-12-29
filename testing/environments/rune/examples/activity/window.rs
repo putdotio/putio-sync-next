@@ -78,8 +78,7 @@ struct Update {
 struct Window {
     sampled: Option<Instant>,
     rates: transfer::Rates,
-    reveal: Option<Receiver<bool>>,
-    reveal_failed: bool,
+    reveal: Option<transfer::Reveal>,
     sign_in: signin::SignIn,
     draft: Draft,
     filter: view::Filter,
@@ -97,7 +96,6 @@ impl Default for Window {
             sampled: None,
             rates: transfer::Rates::default(),
             reveal: None,
-            reveal_failed: false,
             sign_in: signin::SignIn::Welcome,
             draft: Draft::default(),
             filter: view::Filter::All,
@@ -152,13 +150,22 @@ fn setup(window: &mut Window, wake: rune::Waker) {
 }
 
 fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
+    const RATE: rune::WakeKey = rune::WakeKey::new(1);
+    const REVEAL: rune::WakeKey = rune::WakeKey::new(2);
+    let now = Instant::now();
+    let mut changed = window.poll_reveal(now, |delay| tx.wake_after_key(REVEAL, delay));
+    if let Some(sampled) = window.sampled {
+        changed |= window
+            .rates
+            .expire(sampled, now, |delay| tx.wake_after_key(RATE, delay));
+    }
     let Some(Update {
         activity: next,
         sampled,
         reply,
     }) = window.updates.as_ref().and_then(|r| r.try_recv().ok())
     else {
-        return false;
+        return changed;
     };
     if next == Activity::SignedOut && window.activity == next {
         return window.link_update(reply, tx);
@@ -167,16 +174,10 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
         .sampled
         .replace(sampled)
         .map(|last| sampled.duration_since(last));
-    let rates = transfer::Rates::between(&window.activity, &next, interval);
-    let mut changed = window.rates != rates;
+    let mut rates = transfer::Rates::between(&window.activity, &next, interval);
+    rates.expire(sampled, now, |delay| tx.wake_after_key(RATE, delay));
+    let changed = changed || window.rates != rates;
     window.rates = rates;
-    if let Some(rx) = &window.reveal
-        && let Ok(ok) = rx.try_recv()
-    {
-        window.reveal = None;
-        window.reveal_failed = !ok;
-        changed = true;
-    }
     if reply.is_none() && next == window.activity {
         return changed;
     }
@@ -201,13 +202,11 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
             });
             if index.is_none() || revision != updated {
                 window.reveal = None;
-                window.reveal_failed = false;
             }
             index.unwrap_or(0)
         }
         _ => {
             window.reveal = None;
-            window.reveal_failed = false;
             0
         }
     };
