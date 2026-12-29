@@ -38,6 +38,12 @@ cancelled or locally deleted file. **More files** extends the list. If another
 client replaces the plan, check the refreshed list before choosing Restore again.
 The CLI also supports `putio-sync plan NAME` and `putio-sync folders restore NAME ID`.
 An incomplete private staging file can still take up space.
+Open **Network** (⌘, on macOS or Ctrl+, on Linux) to set the shared download
+limit in KiB/s. The effective limit shows the lower of the saved shared cap and
+the selected folder’s cap. Folder caps are read-only here. **Restore Default**
+fills in 1048576 KiB/s. Choose **Save** to apply it or **Cancel** to discard it.
+If another client changes settings, cancel and reopen Network before editing.
+
 Use **Next Folder** to change pairs. Pause and Resume change the selected folder pair
 for every client. Closing the window leaves the service running. This example has
 no default profile and never launches the service. Headless renders take one snapshot.

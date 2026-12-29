@@ -329,6 +329,98 @@ fn activity_follows_a_download_across_cli_pause_and_resume() -> io::Result<()> {
 
 #[test]
 #[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn network_edits_keep_the_download_running_and_respect_a_newer_cli_limit() -> io::Result<()> {
+    let mut library = Library::new(364);
+    let remote = library.folder(0, "Dives");
+    let file = library.file(remote, "reef.mkv", 640_000);
+    let expected = library.bytes(file)?;
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), library)?;
+    lab.downloads = Some((1, Duration::from_secs(3600)));
+    let local = lab.local("dives")?;
+    lab.cloud.hold();
+    let daemon = lab.headless(&lab.cloud.token())?;
+    daemon.pair("Dives", &local, remote)?;
+    wait("first block received", || {
+        let folders = daemon.call(Command::Snapshot)?.folders.unwrap();
+        Ok(folders.pairs[0].downloads.unwrap_or_default().received > 0)
+    })?;
+    let initial = daemon.call(Command::Snapshot)?;
+    let token = initial.folders.unwrap().activity[0].cancel.clone().unwrap();
+    let check = |revision, kib| -> io::Result<()> {
+        let snapshot = daemon.call(Command::Snapshot)?;
+        assert_eq!(snapshot.revision, revision);
+        assert_eq!(snapshot.download_limit_kib, kib);
+        let folders = snapshot.folders.unwrap();
+        assert_eq!(folders.activity[0].cancel.as_ref(), Some(&token));
+        Ok(())
+    };
+    let cli = |args: &[&str]| -> io::Result<_> {
+        let output = Process::new(env!("CARGO_BIN_EXE_lab-cli"))
+            .env_clear()
+            .arg("--profile")
+            .arg(lab.profile())
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        Ok(output.stdout)
+    };
+
+    let window = Window::open(&lab, None)?;
+    let open = || {
+        window.title("Downloading")?;
+        window.keys(&["ctrl+comma"])?;
+        window.title("Network")
+    };
+    open()?;
+    window.keys(&["Tab", "ctrl+a", "0", "Return"])?;
+    window.title("Network")?;
+    check(initial.revision, initial.download_limit_kib)?;
+    window.keys(&["ctrl+a", "5", "1", "2"])?;
+    let socket = lab.profile().join(sync_client::SOCKET);
+    let away = socket.with_extension("away");
+    fs::rename(&socket, &away)?;
+    window.title("Waiting for Sync")?;
+    window.keys(&["Return"])?;
+    fs::rename(&away, &socket)?;
+    window.title("Network")?;
+    check(initial.revision, initial.download_limit_kib)?;
+    window.keys(&["Return"])?;
+    window.title("Downloading")?;
+    let saved = initial.revision + 1;
+    check(saved, 512)?;
+    let status: serde_json::Value = serde_json::from_slice(&cli(&["status", "--json"])?)?;
+    assert_eq!(status["folders"][0]["state"], "downloading");
+
+    open()?;
+    window.keys(&["Tab", "ctrl+a", "2", "5", "6"])?;
+    cli(&["set-limit", "768", &saved.to_string()])?;
+    window.title("Settings changed")?;
+    let unchanged = |title: &str| {
+        let start = Instant::now();
+        wait("CLI limit survives Return", || {
+            assert_eq!(window.current_title()?, format!("put.io Sync · {title}"));
+            check(saved + 1, 768)?;
+            Ok(start.elapsed() >= Duration::from_millis(500))
+        })
+    };
+    window.keys(&["Return"])?;
+    unchanged("Settings changed")?;
+    window.keys(&["Escape"])?;
+
+    open()?;
+    window.keys(&["Tab", "Tab", "Return"])?;
+    unchanged("Network")?;
+    window.keys(&["ctrl+Return"])?;
+    window.title("Downloading")?;
+    check(saved + 2, 1_048_576)?;
+    lab.cloud.release();
+    window.title("Up to date")?;
+    assert!(fs::read(local.join("reef.mkv"))? == expected);
+    window.quit()
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
 fn activity_waits_for_the_original_folder_before_resuming() -> io::Result<()> {
     let mut library = Library::new(364);
     let remote = library.folder(0, "Documentaries");
@@ -802,6 +894,10 @@ fn issues_requires_a_fresh_click_to_restore_only_the_selected_nested_file() -> i
     }
     // From Issues, tab past Pause and the first file to the second Restore.
     window.keys(&["Tab", "Tab", "Tab", "Return"])?;
+    window.title("Review files again")?;
+    window.keys(&["ctrl+comma"])?;
+    window.title("Network")?;
+    window.keys(&["Escape"])?;
     window.title("Review files again")?;
     assert!(!selected.try_exists()?);
     assert!(!sibling.try_exists()?);

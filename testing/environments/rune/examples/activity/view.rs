@@ -2,6 +2,8 @@ use super::restore::Recovery;
 use super::{Activity, Window, bytes, can_toggle, status};
 use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use sync_client::{ActivityFile, ActivityState, Command, Pair, State};
+#[path = "network.rs"]
+pub(super) mod network;
 #[path = "setup.rs"]
 mod setup;
 
@@ -385,11 +387,13 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
             pairs,
             warning,
             files,
+            ..
         } => (*account, *revision, pairs, warning, files),
         other => {
             let (message, warning) = match other {
                 Activity::Stopped(warning) => ("Sync is stopped", warning.as_deref()),
                 Activity::Message(message) => (*message, None),
+                Activity::Offline => (super::OFFLINE, None),
                 _ => unreachable!(),
             };
             let mut panel = col()
@@ -412,6 +416,9 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
         }
     };
     let pair = &pairs[s.index];
+    if s.network.open() {
+        return network::pane(s, pair, &t, !rune::is_headless() && cx.system_dark());
+    }
     let mut list = col()
         .key("list")
         .grow(1.0)
@@ -667,6 +674,18 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                 });
             })
             .child(label("Open Sync Folder", 12.0, 400.0, t.link)),
+        );
+    }
+    if s.commands.is_some() {
+        footer = footer.child(
+            button("network", "Network", Window::open_network)
+                .disabled(s.pending)
+                .child(label(
+                    "Network",
+                    12.0,
+                    400.0,
+                    if s.pending { t.secondary } else { t.link },
+                )),
         );
     }
     root.child(el().h(2.0))

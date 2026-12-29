@@ -144,6 +144,7 @@ mod estimates {
         Activity::Folders {
             account,
             revision,
+            limit: 512,
             pairs: vec![],
             warning: None,
             files: rows

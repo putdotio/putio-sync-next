@@ -15,8 +15,10 @@ mod transfer;
 #[path = "view.rs"]
 mod view;
 use onboarding::Draft;
+use view::network::Network;
 
 const SIZE: (f32, f32) = (564.0, 386.0);
+const OFFLINE: &str = "Can’t reach the Sync service";
 
 #[derive(PartialEq)]
 enum Activity {
@@ -26,10 +28,12 @@ enum Activity {
         revision: u64,
     },
     Message(&'static str),
+    Offline,
     Stopped(Option<String>),
     Folders {
         account: u64,
         revision: u64,
+        limit: u32,
         pairs: Vec<Pair>,
         files: Vec<sync_client::ActivityFile>,
         warning: Option<String>,
@@ -55,6 +59,7 @@ fn activity(snapshot: Snapshot) -> Activity {
     Activity::Folders {
         account,
         revision: snapshot.revision,
+        limit: snapshot.download_limit_kib,
         pairs: folders.pairs,
         files: folders.activity,
         warning: snapshot.warning,
@@ -67,7 +72,7 @@ fn read(profile: &Path) -> Activity {
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
             Activity::Message("Sync versions don’t match")
         }
-        Err(_) => Activity::Message("Can’t reach the Sync service"),
+        Err(_) => Activity::Offline,
     }
 }
 
@@ -78,6 +83,7 @@ struct Update {
 }
 
 struct Window {
+    network: Network,
     recovery: restore::Recovery,
     last_file_action: Option<Instant>,
     sampled: Option<Instant>,
@@ -97,6 +103,7 @@ struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
+            network: Network::default(),
             recovery: restore::Recovery::default(),
             last_file_action: None,
             sampled: None,
@@ -174,7 +181,11 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
         return changed;
     };
     // A sign-out snapshot can precede the last folder read's reply.
-    if next == Activity::SignedOut && window.activity == next && !window.recovery.reading() {
+    if next == Activity::SignedOut
+        && window.activity == next
+        && !window.recovery.reading()
+        && !window.network.saving
+    {
         return window.link_update(reply, tx);
     }
     let interval = window
@@ -185,7 +196,20 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     rates.expire(sampled, now, |delay| tx.wake_after_key(RATE, delay));
     let changed = changed || window.rates != rates;
     window.rates = rates;
+    // A failed read says nothing about the selected folder or the draft's revision.
+    if window.network.open() && next == Activity::Offline {
+        window.network.offline = true;
+        window.sampled = None;
+        if let Some(result) = reply {
+            window.pending = false;
+            window.network.confirm(&next, result, tx);
+        }
+        window.update_title(tx);
+        return true;
+    }
+    let reconnected = std::mem::take(&mut window.network.offline);
     if reply.is_none()
+        && !reconnected
         && next == window.activity
         && !matches!(
             window.recovery,
@@ -194,6 +218,7 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     {
         return changed;
     }
+    window.network.observe(&next);
     window.index = match (&window.activity, &next) {
         (
             Activity::Folders {
@@ -241,10 +266,15 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     if window.activity == Activity::SignedOut {
         window.sign_in = signin::SignIn::Welcome;
     }
+    if reconnected {
+        window.network.reconnected(&next, tx);
+    }
     let periodic = reply.is_none();
     if let Some(result) = reply {
         window.pending = false;
-        if matches!(window.recovery, restore::Recovery::Abandoned) {
+        if window.network.saving {
+            window.network.confirm(&next, result, tx);
+        } else if matches!(window.recovery, restore::Recovery::Abandoned) {
             window.recovery = restore::Recovery::Idle;
         } else if let Activity::Empty { account, revision } = next {
             if matches!(window.activity, Activity::Empty { account: old, .. } if account == old) {
@@ -263,39 +293,50 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
         let selected = &pairs[window.index];
         if selected.unavailable.is_some() || selected.state == Some(State::Unavailable) {
             window.recovery = restore::Recovery::Idle;
-        } else if periodic
+        } else if !window.network.open()
+            && periodic
             && let restore::Recovery::Checking {
                 review,
                 retries: retries @ 1..,
             } = window.recovery
         {
             window.load_files(*account, selected.name.clone(), review, retries - 1);
-        } else if matches!(window.recovery, restore::Recovery::Idle)
+        } else if !window.network.open()
+            && matches!(window.recovery, restore::Recovery::Idle)
             && selected.mode == Mode::Download
         {
             window.load_files(*account, selected.name.clone(), false, 5);
         }
     }
-    let title = match &next {
-        Activity::SignedOut => "Sign in",
-        Activity::Folders { pairs, .. } => window
-            .recovery
-            .title()
-            .filter(|_| window.filter == view::Filter::Issues)
-            .unwrap_or_else(|| {
-                if pairs.len() == 1 {
-                    status(&pairs[0])
-                } else {
-                    "Activity"
-                }
-            }),
-        Activity::Stopped(_) => "Stopped",
-        Activity::Empty { .. } => window.draft.title(),
-        Activity::Message(_) => "Activity",
-    };
-    tx.set_title(format!("put.io Sync · {title}"));
     window.activity = next;
+    window.update_title(tx);
     true
+}
+
+impl Window {
+    fn update_title(&self, tx: &mut Tx) {
+        let title = self
+            .network
+            .title()
+            .unwrap_or_else(|| match &self.activity {
+                Activity::SignedOut => "Sign in",
+                Activity::Folders { pairs, .. } => self
+                    .recovery
+                    .title()
+                    .filter(|_| self.filter == view::Filter::Issues)
+                    .unwrap_or_else(|| {
+                        if pairs.len() == 1 {
+                            status(&pairs[0])
+                        } else {
+                            "Activity"
+                        }
+                    }),
+                Activity::Stopped(_) => "Stopped",
+                Activity::Empty { .. } => self.draft.title(),
+                Activity::Message(_) | Activity::Offline => "Activity",
+            });
+        tx.set_title(format!("put.io Sync · {title}"));
+    }
 }
 
 fn can_toggle(pair: &Pair) -> bool {
@@ -349,6 +390,21 @@ pub fn run() {
                 tx.quit();
                 return true;
             }
+            if event.key == Key::Command(',') {
+                window.open_network(tx);
+                return true;
+            }
+            if window.network.open() {
+                if event.key == Key::Escape {
+                    window.cancel_network(tx);
+                    return true;
+                }
+                if event.key == Key::Enter && event.mods.cmd {
+                    window.save_network(tx);
+                    return true;
+                }
+                return false;
+            }
             if matches!(window.activity, Activity::Empty { .. }) {
                 return window.setup_key(event, tx);
             }
@@ -374,7 +430,7 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    fn snapshot() -> Snapshot {
+    pub(super) fn snapshot() -> Snapshot {
         Snapshot {
             stopped: false,
             warning: None,
@@ -404,7 +460,7 @@ mod tests {
         );
     }
 
-    fn films() -> Pair {
+    pub(super) fn films() -> Pair {
         Pair {
             name: "Films".into(),
             local: "/media/Films".into(),
@@ -429,6 +485,7 @@ mod tests {
         let next = Activity::Folders {
             account: 1,
             revision: 1,
+            limit: 512,
             pairs: vec![films()],
             files: vec![],
             warning: None,
