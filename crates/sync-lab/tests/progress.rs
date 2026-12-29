@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use sync_client::{Command, Downloads, Snapshot};
+use sync_lab::installed::Installed;
 use sync_lab::{ACCOUNT, Daemon, Lab, Library, Link};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_lab-daemon");
@@ -84,6 +85,96 @@ fn counts(found: Option<Downloads>) -> (u64, u64, u64) {
     found.map_or((0, 0, 0), |found| {
         (found.running, found.waiting, found.held)
     })
+}
+
+#[test]
+fn folder_limits_are_independent_and_survive_restart() -> io::Result<()> {
+    let mut library = Library::new(19);
+    for name in ["Films", "Music"] {
+        library.folder(0, name);
+    }
+    let sync = Installed::new(env!("CARGO_BIN_EXE_lab-cli"), DAEMON, library)?;
+    let lab = &sync.lab;
+    let profile = lab.profile().to_string_lossy().into_owned();
+    let cli = |args: &[&str]| sync.cli(&[&["--profile", &profile], args].concat());
+    let daemon = lab.headless(&lab.cloud.token())?;
+    limit(&daemon, 512)?;
+    for name in ["Films", "Music"] {
+        let local = lab.local(name)?;
+        let remote = format!("/{name}");
+        let added = cli(&["add", &remote, &local.to_string_lossy(), "--yes"])?;
+        assert_eq!(added.code, Some(0), "{added:?}");
+    }
+    let check = |snapshot: Snapshot, films, music| {
+        assert_eq!(snapshot.download_limit_kib, 512);
+        let pairs = snapshot.folders.expect("paired folders").pairs;
+        assert_eq!(pairs.len(), 2);
+        for (name, expected) in [("Films", films), ("Music", music)] {
+            let pair = pairs.iter().find(|pair| pair.name == name).expect(name);
+            assert_eq!(pair.download_limit_kib, expected, "{name}");
+        }
+        snapshot.revision
+    };
+    let original = check(daemon.call(Command::Snapshot)?, None, None);
+    let set = cli(&["set-folder-limit", "Films", "64", &original.to_string()])?;
+    assert_eq!(set.code, Some(0), "{set:?}");
+    let current = check(daemon.call(Command::Snapshot)?, Some(64), None);
+    assert_ne!(current, original);
+
+    let music = |account, revision| Command::SetFolderLimit {
+        account,
+        revision,
+        name: "Music".into(),
+        kib: Some(128),
+    };
+    for command in [music(ACCOUNT, original), music(ACCOUNT + 1, current)] {
+        assert!(daemon.call(command).is_err());
+        let unchanged = check(daemon.call(Command::Snapshot)?, Some(64), None);
+        assert_eq!(unchanged, current);
+    }
+    let both = daemon.call(music(ACCOUNT, current))?;
+    let revision = check(both, Some(64), Some(128)).to_string();
+    let stale = cli(&["set-folder-limit", "Films", "inherit", &current.to_string()])?;
+    assert_ne!(stale.code, Some(0), "{stale:?}");
+    check(daemon.call(Command::Snapshot)?, Some(64), Some(128));
+    let reset = cli(&["set-folder-limit", "Films", "inherit", &revision])?;
+    assert_eq!(reset.code, Some(0), "{reset:?}");
+    check(daemon.call(Command::Snapshot)?, None, Some(128));
+    daemon.kill()?;
+    let daemon = lab.headless(&lab.cloud.token())?;
+    check(daemon.call(Command::Snapshot)?, None, Some(128));
+    Ok(())
+}
+
+#[test]
+fn changing_a_folder_limit_keeps_the_active_download() -> io::Result<()> {
+    let case = Case::new(1, |library, remote| {
+        library.file(remote, "film.mkv", 1_600_000);
+    })?;
+    let daemon = case.slow(16)?;
+    let received = |found: Option<Downloads>| found.map_or(0, |found| found.received);
+    let before = wait(&daemon, "no bytes", |found| received(found) >= 40_000)?;
+    let set = |kib| {
+        let revision = daemon.call(Command::Snapshot)?.revision;
+        daemon.call(Command::SetFolderLimit {
+            account: ACCOUNT,
+            revision,
+            name: "films".into(),
+            kib,
+        })
+    };
+    set(Some(16))?;
+    limit(&daemon, FULL)?;
+    wait(&daemon, "no progress under the folder limit", |found| {
+        received(found) >= received(before) + 40_000
+    })?;
+    set(None)?;
+    wait(&daemon, "still downloading", |found| found.is_none())?;
+    assert_eq!(case.arrived()?, 1);
+    let mut requests = case.lab.cloud.take_requests();
+    requests.retain(|line| line.starts_with("GET https://s1.put.io/"));
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    Ok(())
 }
 
 #[test]
