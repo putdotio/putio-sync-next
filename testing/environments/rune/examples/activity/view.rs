@@ -1,3 +1,4 @@
+use super::restore::Recovery;
 use super::{Activity, Window, bytes, can_toggle, status};
 use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use sync_client::{ActivityFile, ActivityState, Command, Pair, State};
@@ -116,7 +117,7 @@ fn toolbar(s: &Window, t: &Palette, pair: &Pair, account: u64, revision: u64, si
         (Filter::Progress, "In Progress"),
         (Filter::Issues, "Issues"),
     ] {
-        let mut tab = button(name, name, move |w, _| w.filter = filter)
+        let mut tab = button(name, name, move |w, tx| w.select_filter(filter, tx))
             .px(14.0)
             .h(22.0)
             .radius(6.0)
@@ -220,7 +221,7 @@ fn item(
                 .child(body)
                 .child(el().h(1.0).fill(t.divider)),
         )
-        .child(control.unwrap_or_else(el).w(16.0))
+        .child(control.unwrap_or_else(|| el().w(16.0)))
 }
 
 fn fraction(received: u64, total: u64) -> Option<f32> {
@@ -228,6 +229,18 @@ fn fraction(received: u64, total: u64) -> Option<f32> {
         return None;
     }
     Some(received as f32 / total as f32)
+}
+
+fn file_icon(path: &std::path::Path) -> &'static Icon {
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "mkv" | "mov" | "mp4" | "m4v" | "avi" | "webm" => &VIDEO,
+        _ => &DOCUMENT,
+    }
 }
 
 fn file_row(
@@ -238,27 +251,12 @@ fn file_row(
     account: u64,
     revision: u64,
 ) -> El {
-    let extension = file
-        .path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let symbol = match extension.as_str() {
-        "mkv" | "mov" | "mp4" | "m4v" | "avi" | "webm" => &VIDEO,
-        _ => &DOCUMENT,
-    };
+    let symbol = file_icon(&file.path);
     let name = file.path.to_string_lossy();
     let cancel = file.cancel.clone().map(|token| {
         let pair = file.pair.clone();
         button("cancel-download", "Cancel download", move |w, tx| {
-            if w.pending
-                || tx.press_clicks() > 1
-                || w.last_cancel.is_some_and(|last| {
-                    tx.press_clicks() > 0
-                        && last.elapsed().as_secs_f64() < tx.double_click_interval()
-                })
-            {
+            if w.pending || w.repeated_file_action(tx) {
                 return;
             }
             let Activity::Folders {
@@ -280,7 +278,7 @@ fn file_row(
             {
                 return;
             }
-            w.last_cancel = Some(std::time::Instant::now());
+            w.last_file_action = Some(std::time::Instant::now());
             w.pending = w.commands.as_ref().is_some_and(|sender| {
                 sender
                     .try_send(Command::CancelDownload {
@@ -298,6 +296,7 @@ fn file_row(
             }
         })
         .label(format!("Cancel download of {name}"))
+        .w(16.0)
         .h(26.0)
         .child(icon(&CANCEL, 16.0).color(t.reveal).a11y_hidden())
     });
@@ -326,6 +325,7 @@ fn file_row(
         ActivityState::Downloaded => {
             let target = file.clone();
             let reveal = button("reveal", "Reveal", move |w, _| w.reveal(&target))
+                .w(16.0)
                 .label(format!("Reveal {name} in folder"))
                 .h(26.0)
                 .child(icon(&REVEAL, 16.0).color(t.reveal).a11y_hidden());
@@ -421,7 +421,84 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
         );
     }
     let mut displayed = false;
-    if s.filter != Filter::Issues {
+    let mut recovery_summary = None;
+    if s.filter == Filter::Issues {
+        match &s.recovery {
+            Recovery::Ready {
+                plan,
+                review,
+                checking,
+            } if pair.unavailable.is_none() && pair.state != Some(State::Unavailable) => {
+                for file in &plan.items {
+                    let Some(remote) = file.remote else { continue };
+                    let name = file.path.to_string_lossy();
+                    let token = plan.token.clone();
+                    let action = button("restore", "Restore", move |w, tx| {
+                        w.restore_file(&token, remote, tx)
+                    })
+                    .label(format!("Restore {name}"))
+                    .h(26.0)
+                    .child(label("Restore", 13.0, 510.0, t.link).a11y_hidden());
+                    let detail = if file.action == sync_client::Action::CancelledUpdate {
+                        "Update cancelled"
+                    } else {
+                        "Not downloaded"
+                    };
+                    list = list.child(
+                        item(
+                            &t,
+                            file_icon(&file.path),
+                            &name,
+                            detail,
+                            "",
+                            None,
+                            Some(action),
+                        )
+                        .key(format!("restore:{remote}")),
+                    );
+                    displayed = true;
+                }
+                if plan.next.is_some() {
+                    list = list.child(
+                        button("more-files", "More files", |w, _| w.more_files())
+                            .h(34.0)
+                            .child(label("More files", 13.0, 510.0, t.link)),
+                    );
+                }
+                recovery_summary = match (*review, plan.items.len(), plan.next) {
+                    (true, _, _) => Some("Check the list before restoring again.".into()),
+                    _ if *checking => {
+                        Some("Still checking files. Select Issues to refresh.".into())
+                    }
+                    (_, _, Some(_)) => Some("More files available".into()),
+                    (_, 0, _) => None,
+                    (_, 1, _) => Some("1 file available to restore".into()),
+                    (_, n, _) => Some(format!("{n} files available to restore")),
+                };
+            }
+            Recovery::Loading { .. }
+            | Recovery::Checking { .. }
+            | Recovery::Restoring
+            | Recovery::Failed => {
+                let message = match s.recovery {
+                    Recovery::Checking { retries: 0, .. } => {
+                        "Still checking files. Select Issues to refresh."
+                    }
+                    Recovery::Failed => "Couldn’t load files. Select Issues to try again.",
+                    Recovery::Restoring => "Requesting restore…",
+                    _ => "Checking files…",
+                };
+                list = list.child(row().h(90.0).center().child(label(
+                    message,
+                    13.0,
+                    400.0,
+                    t.secondary,
+                )));
+                displayed = true;
+            }
+            _ => (),
+        }
+    } else {
         for (i, file) in files
             .iter()
             .enumerate()
@@ -492,7 +569,9 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
         1 => "1 file remaining".to_owned(),
         n => format!("{n} files remaining"),
     };
-    if let Some(speed) = s.rates.speed(files, &pair.name, downloads.running) {
+    if let Some(detail) = recovery_summary {
+        summary = detail;
+    } else if let Some(speed) = s.rates.speed(files, &pair.name, downloads.running) {
         summary.push_str(&format!(" · {}/s", bytes(speed)));
     }
     let mut footer = row().key("footer").px(19.0).h(38.0).gap(14.0).center_y();
@@ -504,9 +583,13 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
     footer = footer.child(label(summary, 12.0, 400.0, t.secondary).grow(1.0));
     if count > 1 {
         footer = footer.child(
-            button("next", "Next Folder", move |w, _| {
+            button("next", "Next Folder", move |w, tx| {
+                if w.pending {
+                    return;
+                }
                 w.reveal = None;
-                w.index = (w.index + 1) % count
+                w.index = (w.index + 1) % count;
+                w.select_filter(w.filter, tx);
             })
             .child(label("Next Folder", 12.0, 400.0, t.link)),
         );
