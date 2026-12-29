@@ -674,12 +674,15 @@ fn issues_requires_a_fresh_click_to_restore_only_the_selected_nested_file() -> i
 
     // Another client replaces the plan after Desktop has rendered its buttons.
     let plan = daemon.plan("Dives")?;
-    assert_eq!(plan.len(), 2, "{plan:?}");
-    for (item, id) in plan.iter().zip([first, second]) {
+    assert_eq!(plan.len(), 3, "{plan:?}");
+    assert_eq!(plan[0].action, Action::DeletedInside);
+    assert_eq!(plan[0].remote, Some(nested));
+    for (item, id) in plan[1..].iter().zip([first, second]) {
         assert_eq!(item.action, Action::Deleted);
         assert_eq!(item.remote, Some(id));
     }
-    restore_second()?;
+    // From Issues, tab past Pause and the first file to the second Restore.
+    window.keys(&["Tab", "Tab", "Tab", "Return"])?;
     window.title("Review files again")?;
     assert!(!selected.try_exists()?);
     assert!(!sibling.try_exists()?);
@@ -694,9 +697,11 @@ fn issues_requires_a_fresh_click_to_restore_only_the_selected_nested_file() -> i
     assert!(fs::read(selected)? == expected);
     assert!(!sibling.try_exists()?);
     let remaining = daemon.settled_plan("Dives")?;
-    assert_eq!(remaining.len(), 1, "{remaining:?}");
-    assert_eq!(remaining[0].action, Action::Deleted);
-    assert_eq!(remaining[0].remote, Some(first));
+    assert_eq!(remaining.len(), 2, "{remaining:?}");
+    assert_eq!(remaining[0].action, Action::DeletedInside);
+    assert_eq!(remaining[0].remote, Some(nested));
+    assert_eq!(remaining[1].action, Action::Deleted);
+    assert_eq!(remaining[1].remote, Some(first));
     window.quit()
 }
 
