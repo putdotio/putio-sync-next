@@ -1022,7 +1022,10 @@ impl Service {
             login
                 .permissions(false)
                 .and_then(|permissions| login.register_checked(permissions))
-                .and_then(|()| self.verify_login_file(&self.profile, &promise.directory))
+                .and_then(|registration| {
+                    self.verify_login_file(&self.profile, &promise.directory)
+                        .map_err(|failure| login.rollback(&registration, failure))
+                })
                 .map(|()| runs)
         };
         promise.remove();
@@ -1213,45 +1216,40 @@ impl Service {
         let registered = login.register_checked(permissions);
         promise.remove();
         drop(change);
+        let registration = match registered {
+            Ok(registration) => registration,
+            Err(failure) => {
+                self.pin_matches(&expected)?;
+                let _ = self.join_alone(permissions, Some(expected));
+                return Err(failure);
+            }
+        };
+        let rollback = |failure| login.rollback(&registration, failure);
+        self.pin_matches(&expected).map_err(rollback)?;
+        let result = self.transfer(login, permissions, runs, expected);
+        self.pin_matches(&expected).map_err(rollback)?;
+        let Err(mut failure) = result else {
+            return result;
+        };
+        if let Ok(Some(login)) = self.login() {
+            self.pin_matches(&expected).map_err(rollback)?;
+            let saved = self
+                .saved_pinned("--is-stopped", Some(&expected))
+                .map_err(rollback)?;
+            self.pin_matches(&expected).map_err(rollback)?;
+            // A concurrent Stop does not end the start at login.
+            if matches!(saved, Saved::Stopped(_)) {
+                let runs = login.runs();
+                self.pin_matches(&expected).map_err(rollback)?;
+                return Ok(runs);
+            }
+            failure = Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into());
+        }
+        let failure = rollback(failure);
         self.pin_matches(&expected)?;
-        registered.inspect_err(|_| {
-            let _ = self.join_alone(permissions, Some(expected));
-        })?;
-        self.transfer(login, permissions, runs, expected)
-            .or_else(|mut failure| {
-                let pin = Some(expected);
-                if let Some(pin) = pin.as_ref() {
-                    self.pin_matches(pin)?;
-                }
-                if let Ok(Some(login)) = self.login() {
-                    if let Some(pin) = pin.as_ref() {
-                        self.pin_matches(pin)?;
-                    }
-                    let stopped = match pin.as_ref() {
-                        Some(pin) => {
-                            matches!(self.saved_pinned("--is-stopped", Some(pin))?, Saved::Stopped(_))
-                        }
-                        None => matches!(self.off(), Off::Stopped(_)),
-                    };
-                    // The user stopped Sync in the meantime. That does not end the start at login.
-                    if stopped {
-                        return Ok(login.runs());
-                    }
-                    if let Some(pin) = pin.as_ref() {
-                        self.pin_matches(pin)?;
-                    }
-                    failure = login.remove().err().unwrap_or_else(|| Failure::Failed("Sync cannot start at login by itself, because systemd did not start its service. Run \"putio-sync start\" after each login, or try again with \"putio-sync autostart on\".".into()));
-                }
-                if let Some(pin) = pin.as_ref() {
-                    self.pin_matches(pin)?;
-                }
-                // The caller asks whether Sync runs.
-                let _ = self.join_alone(permissions, pin);
-                if let Some(pin) = pin.as_ref() {
-                    self.pin_matches(pin)?;
-                }
-                Err(failure)
-            })
+        let _ = self.join_alone(permissions, Some(expected));
+        self.pin_matches(&expected)?;
+        Err(failure)
     }
 
     /// Whether the system ends Sync when the user logs out. The last logout can be the end of an
