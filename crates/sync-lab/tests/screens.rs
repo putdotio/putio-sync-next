@@ -121,7 +121,7 @@ fn questions_never_start_sync_and_say_why_it_does_not_run() -> io::Result<()> {
                     "format": 1, "sync": state, "message": text.trim_end(), "problems": null
                 });
                 if command == "status" {
-                    for field in ["signed_in", "user", "folders"] {
+                    for field in ["signed_in", "user", "folders", "download_limit_kib"] {
                         wanted[field] = Value::Null;
                     }
                 }
@@ -142,6 +142,45 @@ fn questions_never_start_sync_and_say_why_it_does_not_run() -> io::Result<()> {
 }
 
 #[test]
+fn status_json_distinguishes_inheritance_from_a_capped_override() -> io::Result<()> {
+    let case = Case::new(|_, _| {})?;
+    let daemon = case.pair()?;
+    let mut revision = daemon.call(Command::Snapshot)?.revision;
+    for (shared, folder, effective) in [
+        (512, Some(1024), 512),
+        (2048, Some(1024), 1024),
+        (2048, None, 2048),
+        (256, None, 256),
+    ] {
+        let current = daemon.call(Command::Snapshot)?;
+        if current.download_limit_kib != shared {
+            revision = daemon
+                .call(Command::SetLimit {
+                    revision,
+                    kib: shared,
+                })?
+                .revision;
+        }
+        if current.folders.unwrap().pairs[0].download_limit_kib != folder {
+            revision = daemon
+                .call(Command::SetFolderLimit {
+                    account: ACCOUNT,
+                    revision,
+                    name: "films".into(),
+                    kib: folder,
+                })?
+                .revision;
+        }
+        let status = case.json("status")?;
+        let pair = &status["folders"][0];
+        assert_eq!(status["download_limit_kib"], shared);
+        assert_eq!(pair.get("download_limit_kib"), Some(&json!(folder)));
+        assert_eq!(pair["effective_download_limit_kib"], effective);
+    }
+    Ok(())
+}
+
+#[test]
 fn each_state_has_its_line_and_its_word() -> io::Result<()> {
     let case = Case::new(|library, remote| {
         for at in 0..3 {
@@ -152,6 +191,7 @@ fn each_state_has_its_line_and_its_word() -> io::Result<()> {
     assert_eq!(case.cli(&["status"])?, done(LOGIN));
     let status = case.json("status")?;
     assert_eq!(status["signed_in"], false);
+    assert_eq!(status.get("download_limit_kib"), Some(&Value::Null));
     assert_eq!(status["message"], LOGIN.trim_end());
     assert!(status["folders"].is_null() && status["user"].is_null());
     for args in [&["problems"][..], &["problems", "--json"]] {
@@ -191,7 +231,9 @@ fn each_state_has_its_line_and_its_word() -> io::Result<()> {
     assert_eq!(
         case.json("status")?,
         json!({"format": 1, "sync": "running", "message": null, "signed_in": true,
+            "download_limit_kib": 1048576,
             "user": "altay", "problems": 0, "folders": [{
+                "download_limit_kib": null, "effective_download_limit_kib": 1048576,
                 "name": "films", "local": case.local, "remote": "/Films",
                 "remote_id": case.remote, "mode": "download", "state": "up_to_date",
                 "files": files, "downloading_bytes": null, "problems": 0}]})
