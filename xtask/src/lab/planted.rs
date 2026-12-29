@@ -1104,8 +1104,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "a failed handover forgets its pin during recovery",
         file: REACH,
-        from: "            .or_else(|mut failure| {\n                let pin = Some(expected);",
-        to: "            .or_else(|mut failure| {\n                let pin = None;",
+        from: "let result = self.transfer(login, permissions, runs, expected);",
+        to: "let result = self.transfer(login, permissions, runs, expected);\n        if result.is_err() { let _ = self.join_alone(permissions, None); }",
         catch: Catch::Test("autostart", "a_failed_handover_keeps_its_pin_before_recovery_side_effects"),
     },
     Bug {
@@ -2355,8 +2355,8 @@ const BUGS: &[Bug] = &[
         breaks: LOGIN,
         name: "autostart on keeps a service that systemd does not start",
         file: REACH,
-        from: "failure = login.remove().err()",
-        to: "failure = Ok::<(), Failure>(()).err()",
+        from: "let failure = rollback(failure);",
+        to: "let failure = failure;",
         catch: Catch::Test("autostart", "autostart_on_leaves_no_service_that_systemd_does_not_start"),
     },
     Bug {
