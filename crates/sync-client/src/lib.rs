@@ -139,6 +139,14 @@ pub enum Command {
         name: String,
         remote: u64,
     },
+    /// Restore exactly one file from a reviewed plan. Older daemons must reject
+    /// this request rather than interpret the ID as a folder to restore.
+    RestoreFile {
+        account: u64,
+        name: String,
+        remote: u64,
+        token: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
