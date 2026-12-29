@@ -116,8 +116,29 @@ fn folder_limits_are_independent_and_survive_restart() -> io::Result<()> {
         snapshot.revision
     };
     let original = check(daemon.call(Command::Snapshot)?, None, None);
-    let set = cli(&["set-folder-limit", "Films", "64", &original.to_string()])?;
+    let shown = cli(&["snapshot"])?;
+    assert!(
+        shown
+            .out
+            .contains(&format!("Revision {original} | Download limit: 512 KiB/s")),
+        "{shown:?}"
+    );
+    assert_eq!(shown.out.matches("Inherited: 512 KiB/s").count(), 2);
+    let edit = |account: u64, revision: u64, value: &str| {
+        cli(&[
+            "folders",
+            "limit",
+            &account.to_string(),
+            &revision.to_string(),
+            "Films",
+            value,
+        ])
+    };
+    let wrong = edit(ACCOUNT + 1, original, "64")?;
+    assert_eq!(wrong.code, Some(1), "{wrong:?}");
+    let set = edit(ACCOUNT, original, "64")?;
     assert_eq!(set.code, Some(0), "{set:?}");
+    assert!(set.out.contains("Effective: 64 KiB/s"), "{set:?}");
     let current = check(daemon.call(Command::Snapshot)?, Some(64), None);
     assert_ne!(current, original);
 
@@ -125,7 +146,7 @@ fn folder_limits_are_independent_and_survive_restart() -> io::Result<()> {
         account,
         revision,
         name: "Music".into(),
-        kib: Some(128),
+        kib: Some(1024),
     };
     for command in [music(ACCOUNT, original), music(ACCOUNT + 1, current)] {
         assert!(daemon.call(command).is_err());
@@ -133,16 +154,24 @@ fn folder_limits_are_independent_and_survive_restart() -> io::Result<()> {
         assert_eq!(unchanged, current);
     }
     let both = daemon.call(music(ACCOUNT, current))?;
-    let revision = check(both, Some(64), Some(128)).to_string();
-    let stale = cli(&["set-folder-limit", "Films", "inherit", &current.to_string()])?;
-    assert_ne!(stale.code, Some(0), "{stale:?}");
-    check(daemon.call(Command::Snapshot)?, Some(64), Some(128));
-    let reset = cli(&["set-folder-limit", "Films", "inherit", &revision])?;
+    let revision = check(both, Some(64), Some(1024));
+    let shown = cli(&["snapshot"])?;
+    assert!(
+        shown
+            .out
+            .contains("Folder limit: 1024 KiB/s | Effective: 512 KiB/s"),
+        "{shown:?}"
+    );
+    let stale = edit(ACCOUNT, current, "inherit")?;
+    assert_eq!(stale.code, Some(1), "{stale:?}");
+    check(daemon.call(Command::Snapshot)?, Some(64), Some(1024));
+    let reset = edit(ACCOUNT, revision, "inherit")?;
     assert_eq!(reset.code, Some(0), "{reset:?}");
-    check(daemon.call(Command::Snapshot)?, None, Some(128));
+    assert!(reset.out.contains("Inherited: 512 KiB/s"), "{reset:?}");
+    check(daemon.call(Command::Snapshot)?, None, Some(1024));
     daemon.kill()?;
     let daemon = lab.headless(&lab.cloud.token())?;
-    check(daemon.call(Command::Snapshot)?, None, Some(128));
+    check(daemon.call(Command::Snapshot)?, None, Some(1024));
     Ok(())
 }
 
@@ -151,9 +180,10 @@ fn changing_a_folder_limit_keeps_the_active_download() -> io::Result<()> {
     let case = Case::new(1, |library, remote| {
         library.file(remote, "film.mkv", 1_600_000);
     })?;
-    let daemon = case.slow(16)?;
+    case.lab.cloud.hold();
+    let daemon = case.pair()?;
     let received = |found: Option<Downloads>| found.map_or(0, |found| found.received);
-    let before = wait(&daemon, "no bytes", |found| received(found) >= 40_000)?;
+    wait(&daemon, "no bytes", |found| received(found) > 0)?;
     let set = |kib| {
         let revision = daemon.call(Command::Snapshot)?.revision;
         daemon.call(Command::SetFolderLimit {
@@ -163,13 +193,24 @@ fn changing_a_folder_limit_keeps_the_active_download() -> io::Result<()> {
             kib,
         })
     };
-    set(Some(16))?;
-    limit(&daemon, FULL)?;
+    set(Some(64))?;
+    let start = Instant::now();
+    case.lab.cloud.release();
     wait(&daemon, "no progress under the folder limit", |found| {
-        received(found) >= received(before) + 40_000
+        assert!(found.is_some(), "download finished without pacing");
+        received(found) >= 192 * 1024
     })?;
+    // Allow for the first block and reads already in flight at the edit.
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    let reset = Instant::now();
     set(None)?;
-    wait(&daemon, "still downloading", |found| found.is_none())?;
+    wait(&daemon, "still downloading", |found| {
+        assert!(
+            reset.elapsed() < Duration::from_secs(10),
+            "folder cap still active"
+        );
+        found.is_none()
+    })?;
     assert_eq!(case.arrived()?, 1);
     let mut requests = case.lab.cloud.take_requests();
     requests.retain(|line| line.starts_with("GET https://s1.put.io/"));

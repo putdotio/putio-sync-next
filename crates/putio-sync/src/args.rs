@@ -19,9 +19,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("status [--json]", "Show what Sync does now"),
     ("problems [--json]", "Show what holds files back"),
     ("plan NAME", "Show what Sync would change"),
+    ("snapshot", "Show the revision and download limits"),
     (
         "set-limit KIB REVISION",
         "Limit the speed, in KiB per second",
+    ),
+    (
+        "folders limit ID REV NAME KIB|inherit",
+        "Set or clear a folder limit in KiB/s",
     ),
     ("tui", "Watch Sync in this terminal"),
     ("folders", "Show the folders on put.io"),

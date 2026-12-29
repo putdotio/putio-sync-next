@@ -66,7 +66,7 @@ fn progress(downloads: &Downloads) -> String {
     parts.join(" | ")
 }
 
-fn render_pair(text: &mut String, pair: &Pair) {
+fn render_pair(text: &mut String, pair: &Pair, shared: u32) {
     let (mode, direction) = match pair.mode {
         Mode::Download => ("download", "←"),
         Mode::TwoWay => ("two-way", "↔"),
@@ -82,9 +82,11 @@ fn render_pair(text: &mut String, pair: &Pair) {
         quoted(&pair.local),
         pair.remote
     ));
-    if let Some(kib) = pair.download_limit_kib {
-        text.push_str(&format!(" | {kib} KiB/s"));
-    }
+    text.push_str(" | ");
+    text.push_str(&crate::settings::folder_limit(
+        shared,
+        pair.download_limit_kib,
+    ));
     if pair.paused {
         text.push_str(" | Paused manually");
     }
@@ -182,7 +184,7 @@ fn describe(snapshot: Snapshot) -> String {
             rules(&view.exclude)
         ));
         for pair in &view.pairs {
-            render_pair(&mut text, pair);
+            render_pair(&mut text, pair, snapshot.download_limit_kib);
         }
         if let Some(plan) = view.plan {
             text.push_str(&format!(
@@ -259,7 +261,7 @@ fn describe(snapshot: Snapshot) -> String {
                 text.push_str(&format!("\nRemove pair {name} and keep both copies."));
             }
             for pair in &preview.pairs {
-                render_pair(&mut text, pair);
+                render_pair(&mut text, pair, snapshot.download_limit_kib);
             }
             text.push_str(&format!("\nItems reviewed: {}.", preview.total));
             for item in preview.observations {
@@ -378,6 +380,15 @@ fn folder_command(args: &[String]) -> Result<Command, Failure> {
     let number = |arg: &str| arg.parse().map_err(|_| usage());
     match rest {
         [] => Ok(Command::Folders),
+        [op, account, revision, name, limit] if op == "limit" => Ok(Command::SetFolderLimit {
+            account: number(account)?,
+            revision: number(revision)?,
+            name: name.clone(),
+            kib: match limit.as_str() {
+                "inherit" => None,
+                _ => Some(limit.parse().map_err(|_| usage())?),
+            },
+        }),
         [op, account, parent, rest @ ..] if op == "list" && rest.len() <= 1 => {
             Ok(Command::Browse {
                 account: number(account)?,
@@ -514,7 +525,6 @@ enum Task {
     Problems {
         json: bool,
     },
-    /// What the test scenarios read.
     Snapshot,
     Short(Short, String),
     Login,
@@ -704,7 +714,7 @@ fn a_folder_pair_shows_only_the_downloads_it_has() {
     };
     let shown = |downloads| {
         let mut text = String::new();
-        render_pair(&mut text, &pair(downloads));
+        render_pair(&mut text, &pair(downloads), 512);
         text.lines().skip(2).map(str::to_owned).collect::<Vec<_>>()
     };
     assert_eq!(shown(None), [""; 0]);
