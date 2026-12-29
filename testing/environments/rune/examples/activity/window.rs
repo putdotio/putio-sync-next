@@ -266,6 +266,9 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     if window.activity == Activity::SignedOut {
         window.sign_in = signin::SignIn::Welcome;
     }
+    if reconnected {
+        window.network.reconnected(&next, tx);
+    }
     let periodic = reply.is_none();
     if let Some(result) = reply {
         window.pending = false;
@@ -457,7 +460,7 @@ mod tests {
         );
     }
 
-    fn films() -> Pair {
+    pub(super) fn films() -> Pair {
         Pair {
             name: "Films".into(),
             local: "/media/Films".into(),

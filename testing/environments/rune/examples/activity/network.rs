@@ -11,6 +11,7 @@ pub(crate) struct Network {
     value: TextEdit,
     pub(crate) saving: bool,
     pub(crate) offline: bool,
+    receipt: Option<(u64, u32)>,
     stale: bool,
     failed: bool,
 }
@@ -63,6 +64,24 @@ impl Network {
         tx: &mut Tx,
     ) {
         self.saving = false;
+        self.receipt = reply
+            .ok()
+            .map(|saved| (saved.revision, saved.download_limit_kib));
+        if *next != Activity::Offline {
+            self.check_receipt(next, tx);
+        } else {
+            self.failed = self.receipt.is_none();
+        }
+    }
+
+    pub(crate) fn reconnected(&mut self, next: &Activity, tx: &mut Tx) {
+        if self.receipt.is_some() {
+            self.check_receipt(next, tx);
+        }
+    }
+
+    fn check_receipt(&mut self, next: &Activity, tx: &mut Tx) {
+        let receipt = self.receipt.take();
         let Activity::Folders {
             revision, limit, ..
         } = next
@@ -73,10 +92,7 @@ impl Network {
         if !self.open() {
             return;
         }
-        if reply
-            .is_ok_and(|saved| saved.revision == *revision && saved.download_limit_kib == *limit)
-            && self.limit() == Some(*limit)
-        {
+        if receipt == Some((*revision, *limit)) && self.limit() == Some(*limit) {
             *self = Self::default();
             tx.blur();
         } else {
@@ -175,6 +191,75 @@ fn effective(shared: u32, folder: Option<u32>) -> u32 {
 }
 
 #[test]
+fn reconnect_checks_the_save_receipt_without_repeating_the_write() {
+    use super::super::{
+        Update, poll,
+        tests::{films, snapshot},
+    };
+    use std::sync::mpsc::sync_channel;
+    let folders = |account, revision, limit| Activity::Folders {
+        account,
+        revision,
+        limit,
+        pairs: vec![films()],
+        files: vec![],
+        warning: None,
+    };
+    for (account, revision, limit, title) in [
+        (7, 2, 512, None),
+        (7, 3, 512, Some("Settings changed")),
+        (7, 2, 128, Some("Settings changed")),
+        (8, 2, 128, None),
+    ] {
+        let (send, commands) = sync_channel(1);
+        let (publish, updates) = sync_channel(1);
+        let mut w = Window {
+            activity: folders(7, 1, 1024),
+            commands: Some(send),
+            updates: Some(updates),
+            ..Window::default()
+        };
+        let mut tx = Tx::default();
+        w.open_network(&mut tx);
+        w.network.value = TextEdit::new("512");
+        w.save_network(&mut tx);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SetLimit {
+                revision: 1,
+                kib: 512
+            })
+        ));
+        let update = |activity, reply| {
+            publish
+                .send(Update {
+                    activity,
+                    sampled: std::time::Instant::now(),
+                    reply,
+                })
+                .unwrap()
+        };
+        let saved = Snapshot {
+            account: Some(7),
+            revision: 2,
+            download_limit_kib: 512,
+            ..snapshot()
+        };
+        update(Activity::Offline, Some(Ok(saved)));
+        assert!(poll(&mut w, 0.0, &mut tx));
+        update(Activity::Offline, None);
+        assert!(poll(&mut w, 0.0, &mut tx));
+        assert_eq!(w.network.title(), Some("Waiting for Sync"));
+        w.save_network(&mut tx);
+        update(folders(account, revision, limit), None);
+        assert!(poll(&mut w, 0.0, &mut tx));
+        assert_eq!(w.network.title(), title);
+        assert!(!w.pending);
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
 fn a_new_account_without_folder_information_closes_the_editor() {
     let mut editor = Network {
         source: Some((7, 1)),
@@ -228,7 +313,7 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
     let ink = pick(0x202023, 0xf6f6f8);
     let secondary = pick(0x59595f, 0xc2c2ca);
     let n = &s.network;
-    let locked = n.stale || n.saving;
+    let locked = n.stale || n.saving || n.receipt.is_some();
     let limit = n.limit();
     let folder = pair.download_limit_kib;
     let Activity::Folders { limit: current, .. } = &s.activity else {
@@ -333,7 +418,7 @@ pub(super) fn pane(s: &Window, pair: &Pair, t: &Palette, dark: bool) -> El {
             "default",
             "Restore Default",
             |w, _| {
-                if !w.pending && !w.network.stale {
+                if !w.pending && !w.network.stale && w.network.receipt.is_none() {
                     w.network.value = TextEdit::new(DEFAULT.to_string());
                     w.network.failed = false;
                 }
