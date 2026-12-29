@@ -451,7 +451,18 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                 plan,
                 review,
                 checking,
-            } if pair.unavailable.is_none() && pair.state != Some(State::Unavailable) => {
+                ..
+            }
+            | Recovery::Loading {
+                previous: Some(plan),
+                review,
+                checking,
+                ..
+            } if (!s.pending || !plan.items.is_empty())
+                && pair.unavailable.is_none()
+                && pair.state != Some(State::Unavailable) =>
+            {
+                let ink = if s.pending { t.link.alpha(0.4) } else { t.link };
                 for file in &plan.items {
                     let Some(remote) = file.remote else { continue };
                     let name = file.path.to_string_lossy();
@@ -460,8 +471,9 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                         w.restore_file(&token, remote, tx)
                     })
                     .label(format!("Restore {name}"))
+                    .disabled(s.pending)
                     .h(26.0)
-                    .child(label("Restore", 13.0, 510.0, t.link).a11y_hidden());
+                    .child(label("Restore", 13.0, 510.0, ink).a11y_hidden());
                     let detail = if file.action == sync_client::Action::CancelledUpdate {
                         "Update cancelled"
                     } else {
@@ -488,11 +500,23 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                 if plan.next.is_some() {
                     list = list.child(
                         button("more-files", "More files", |w, _| w.more_files())
+                            .disabled(s.pending)
                             .h(34.0)
-                            .child(label("More files", 13.0, 510.0, t.link)),
+                            .child(label("More files", 13.0, 510.0, ink)),
                     );
                 }
                 recovery_summary = match (*review, plan.items.len(), plan.next) {
+                    _ if s.pending => Some("Checking files…".into()),
+                    _ if matches!(
+                        s.recovery,
+                        Recovery::Ready {
+                            more_failed: true,
+                            ..
+                        }
+                    ) =>
+                    {
+                        Some("Couldn’t load more files. Select Issues to refresh.".into())
+                    }
                     (true, _, _) => Some("Check the list before restoring again.".into()),
                     _ if *checking => {
                         Some("Still checking files. Select Issues to refresh.".into())
@@ -503,7 +527,9 @@ pub(super) fn activity(s: &Window, cx: &mut Cx<Window>) -> El {
                     (_, n, _) => Some(format!("{n} files available to restore")),
                 };
             }
-            Recovery::Abandoned
+            Recovery::Idle if !s.pending => (),
+            Recovery::Idle
+            | Recovery::Abandoned
             | Recovery::Loading { .. }
             | Recovery::Checking { .. }
             | Recovery::Restoring
