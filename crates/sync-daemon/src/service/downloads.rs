@@ -521,7 +521,7 @@ impl<W: Write> Write for Counted<'_, W> {
 pub(super) struct Worker {
     // A durable request can resume after restart. A button belongs to one worker.
     cancel_token: Option<String>,
-    cancelling: Option<((u64, u64), sync_client::Responder)>,
+    cancelling: Option<(u64, sync_client::Responder)>,
     received: Arc<AtomicU64>,
     total: u64,
     pair: String,
@@ -533,8 +533,8 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn wait_for_cancel(&mut self, scope: (u64, u64), response: sync_client::Responder) {
-        self.cancelling = Some((scope, response));
+    pub(super) fn wait_for_cancel(&mut self, account: u64, response: sync_client::Responder) {
+        self.cancelling = Some((account, response));
         self.cancel.send_replace(true);
     }
 }
@@ -552,10 +552,21 @@ fn cancel_request(
     let source = pair.source.as_ref().ok_or_else(changed_download)?;
     let result = profile.cancel(account, request, || Ok(source.clone()), |_| Ok(()));
     resurvey_after_cancel(pair);
-    if !matches!(result?.outcome, sync_core::profile::Outcome::Cancelled) {
+    let op = result?;
+    if !matches!(op.outcome, sync_core::profile::Outcome::Cancelled) {
         return Err(changed_download());
     }
+    checking_cancelled(pair, op.mapping.id);
     Ok(())
+}
+
+// The next survey distinguishes a missing file from a cancelled update.
+fn checking_cancelled(pair: &mut Pair, file: u64) {
+    if let Some(tally) = &mut pair.tally
+        && tally.missing.remove(&file).is_some()
+    {
+        tally.checking += 1;
+    }
 }
 
 fn resurvey_after_cancel(pair: &mut Pair) {
@@ -691,7 +702,26 @@ impl Downloads {
         resurvey_after_cancel(pair);
         result?;
         pair.next.retain(|entry| entry != &next);
+        checking_cancelled(pair, file);
         Ok(None)
+    }
+
+    pub(super) fn cancel_reply(
+        &self,
+        profile: &Profile,
+        mut snapshot: sync_client::Snapshot,
+    ) -> sync_client::Snapshot {
+        let line = self.show(profile, &mut snapshot);
+        snapshot.warning = snapshot.warning.or(line);
+        // The cancellation is durable even if the status read now fails.
+        match profile.runtime() {
+            Ok((cursor, _)) => snapshot.cursor = cursor,
+            Err(error) => super::tell(
+                &mut snapshot,
+                &format!("Download cancelled. Could not refresh sync status: {error}"),
+            ),
+        }
+        snapshot
     }
 
     pub(super) fn activity(
@@ -1032,7 +1062,7 @@ impl Downloads {
         }
         let ended = self.ended.pop_front();
         if let Some(ended) = ended.or_else(|| self.workers.try_join_next_with_id()) {
-            self.settle(profile, ended)?;
+            self.settle(profile, ended, |profile| owner.glance(profile))?;
             return Ok(NOW);
         }
         let Some(account) = account else {
@@ -1481,18 +1511,38 @@ impl Downloads {
         true
     }
 
+    fn finish_cancel(
+        &mut self,
+        profile: &mut Profile,
+        account: u64,
+        worker: &Worker,
+    ) -> io::Result<()> {
+        // The revision guarded the click. A limit change while the writer stopped
+        // must not revive the exact request that the user already cancelled.
+        if self.current != Some((account, profile.current()?.0)) || profile.runtime()?.1 {
+            return Err(changed_download());
+        }
+        let pair = self
+            .pairs
+            .get_mut(&worker.pair)
+            .filter(|pair| pair.connects(&worker.settings))
+            .ok_or_else(changed_download)?;
+        cancel_request(profile, account, pair, &worker.request)
+    }
+
     /// Publish a finished file, or decide when to continue. After a pause, only record how the
     /// download ended.
     fn settle(
         &mut self,
         profile: &mut Profile,
         ended: Result<(Id, Fetched), JoinError>,
+        glance: impl FnOnce(&Profile) -> io::Result<sync_client::Snapshot>,
     ) -> io::Result<()> {
         let id = match &ended {
             Ok((id, _)) => *id,
             Err(error) => error.id(),
         };
-        let Some(worker) = self.running.remove(&id) else {
+        let Some(mut worker) = self.running.remove(&id) else {
             return Ok(());
         };
         let cancelled = *worker.cancel.borrow();
@@ -1503,26 +1553,13 @@ impl Downloads {
             Ok((_, fetched)) => profile.finish_fetch(fetched, now, |_| Ok(())),
             Err(error) => Err(io::Error::other(error)),
         };
-        if let Some((scope, response)) = worker.cancelling {
+        if let Some((account, response)) = worker.cancelling.take() {
             // finish_fetch has released the writer's lease. Never publish this result,
             // even if it finished just before the cancellation signal.
-            let reply = (|| {
-                if self.current != Some(scope)
-                    || profile.runtime()?.1
-                    || profile.current()?.0 != scope.1
-                {
-                    return Err(changed_download());
-                }
-                let pair = self
-                    .pairs
-                    .get_mut(&worker.pair)
-                    .filter(|pair| pair.connects(&worker.settings))
-                    .ok_or_else(changed_download)?;
-                cancel_request(profile, scope.0, pair, &worker.request)?;
-                let mut snapshot = super::glance(profile, None, None, None)?;
-                snapshot.account = Some(scope.0);
-                Ok(snapshot)
-            })();
+            let reply = glance(profile).and_then(|snapshot| {
+                self.finish_cancel(profile, account, &worker)?;
+                Ok(self.cancel_reply(profile, snapshot))
+            });
             if let Err(error) = response.reply(reply.map_err(|e| e.to_string())) {
                 eprintln!("Service connection closed: {}", error.kind());
             }
@@ -2187,7 +2224,7 @@ fn a_cancelled_download_waits_until_the_next_survey() -> io::Result<()> {
     downloads.running.insert(handle.id(), worker);
     handle.abort();
     let ended = runtime.block_on(downloads.workers.join_next_with_id());
-    downloads.settle(&mut profile, ended.expect("a worker"))?;
+    downloads.settle(&mut profile, ended.expect("a worker"), |_| unreachable!())?;
     let pair = &downloads.pairs["films"];
     assert!(pair.survey.is_some());
     let shown = downloads.progress("films", pair);
@@ -2322,6 +2359,48 @@ fn a_listed_file_with_a_pending_update_leaves_other_files_a_retry() -> io::Resul
     assert_eq!(pair.next_survey(None), Some(retry));
     pair.hint.note(retry, None);
     assert_eq!(pair.next_survey(None), None);
+    Ok(())
+}
+
+#[test]
+fn changing_the_limit_while_a_worker_stops_keeps_its_cancellation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let (mut profile, source) = two_pairs(&base)?;
+    let mut downloads = Downloads::new(Some(Schedule::SHIPPED));
+    downloads.reload(&mut profile, 7)?;
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    pair.source = Some(source.clone());
+    let mut next = Next::Download(11);
+    let Some(Started::Fetch(fetch)) = begin(&mut profile, 7, "films", &mut next, &source)? else {
+        panic!("expected a fetch");
+    };
+    let worker = Worker {
+        cancel_token: None,
+        cancelling: None,
+        received: Arc::default(),
+        total: 0,
+        pair: "films".into(),
+        settings: pair.settings.clone(),
+        request: fetch.operation().id.clone(),
+        file: 11,
+        cancel: watch::Sender::new(true),
+    };
+    let revision = profile.current()?.0;
+    profile.set_limit(revision, 128, |_| Ok(()))?;
+    assert_ne!(profile.current()?.0, revision);
+    downloads.reload(&mut profile, 7)?;
+    let fetched = fetch.run(|| true, |_, _, _| Ok(()));
+    let _ = profile.finish_fetch(fetched, profile.now(), |_| Ok(()));
+    assert!(downloads.finish_cancel(&mut profile, 8, &worker).is_err());
+    downloads.finish_cancel(&mut profile, 7, &worker)?;
+    assert!(matches!(
+        profile.operation(7, &worker.request)?.outcome,
+        sync_core::profile::Outcome::Cancelled
+    ));
+    let pair = downloads.pairs.get_mut("films").unwrap();
+    pair.survey_until_complete("films", &mut profile);
+    assert!(pair.next.is_empty());
     Ok(())
 }
 
@@ -2817,7 +2896,7 @@ pub(super) fn exercise_pairs(
         let ended = runtime.block_on(async {
             tokio::time::timeout(SHORT, downloads.workers.join_next_with_id()).await
         })?;
-        downloads.settle(&mut profile, ended.unwrap())?;
+        downloads.settle(&mut profile, ended.unwrap(), |p| owner.glance(p))?;
     }
     let mut view = super::glance(&profile, Some(&source.catalog), None, None)?;
     view.account = Some(7);
@@ -3041,7 +3120,7 @@ pub(super) fn exercise_queued_download(
         let ended = runtime.block_on(async {
             tokio::time::timeout(SHORT, downloads.workers.join_next_with_id()).await
         })?;
-        downloads.settle(profile, ended.unwrap())?;
+        downloads.settle(profile, ended.unwrap(), |_| unreachable!())?;
         assert!(downloads.has_slot());
         Ok(())
     };

@@ -499,6 +499,8 @@ fn check_cancel_reply(workers: usize) -> io::Result<()> {
     })?;
     assert_eq!(reply.account, Some(ACCOUNT));
     assert_eq!(reply.revision, snapshot.revision);
+    assert!(reply.cursor > snapshot.cursor);
+    assert_eq!(reply.cursor, daemon.call(Command::Snapshot)?.cursor);
     let folders = reply.folders.expect("folders in CancelDownload reply");
     assert_eq!(folders.account, ACCOUNT);
     let [pair] = folders.pairs.as_slice() else {
@@ -510,6 +512,7 @@ fn check_cancel_reply(workers: usize) -> io::Result<()> {
     assert_eq!(pair.state, Some(State::Downloading));
     let progress = pair.downloads.expect("sibling progress");
     assert_eq!(progress.running, 1);
+    assert_eq!(progress.waiting, 0);
     assert_eq!((progress.received, progress.total), (received, total));
     assert_eq!(folders.activity.as_slice(), std::slice::from_ref(sibling));
     lab.cloud.release();

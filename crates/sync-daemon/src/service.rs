@@ -402,18 +402,22 @@ fn serve(
             response,
         )) = incoming
         {
-            let result =
-                fetches.cancel_download(&mut profile, &owner, (account, revision), &name, &token);
-            match result {
-                Ok(Some(worker)) => worker.wait_for_cancel((account, revision), response),
-                other => {
-                    let reply = other
-                        .and_then(|_| owner.glance(&profile))
-                        .map_err(|e| e.to_string());
-                    if let Err(error) = response.reply(reply) {
-                        eprintln!("Service connection closed: {}", error.kind());
+            let reply = match owner.glance(&profile) {
+                Ok(snapshot) => {
+                    let scope = (account, revision);
+                    match fetches.cancel_download(&mut profile, &owner, scope, &name, &token) {
+                        Ok(Some(worker)) => {
+                            worker.wait_for_cancel(account, response);
+                            continue;
+                        }
+                        Ok(None) => Ok(fetches.cancel_reply(&profile, snapshot)),
+                        Err(error) => Err(error),
                     }
                 }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = response.reply(reply.map_err(|e| e.to_string())) {
+                eprintln!("Service connection closed: {}", error.kind());
             }
             continue;
         }
