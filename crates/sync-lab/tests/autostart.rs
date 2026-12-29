@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -146,6 +146,114 @@ fn a_failed_reload_keeps_the_existing_login_choice() -> io::Result<()> {
         assert_eq!(state(&sync, &cases)?, if enabled { ON } else { OFF_NOW });
         assert!(fs::read_to_string(unit(&sync))?.contains("\nUMask=0077\n"));
         assert!(sync.services()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_profile_swap_after_enable_restores_the_stopped_service_mask() -> io::Result<()> {
+    let sync = installed(368)?;
+    let parked = allowed_profile(&sync)?;
+    let args = ["autostart", "on"];
+    let on = command(&sync, &working(&sync, ""), &args)?;
+    assert_eq!(with_umask(on, 0o077)?.code, Some(0));
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let cases = format!(
+        " daemon-reload) sed -n 's/^UMask=//p' '{}' >> \"$HOME/masks\";;
+          enable) mv '{}' '{}' && mv '{}' '{}';;",
+        unit(&sync).display(),
+        profile.display(),
+        moved.display(),
+        parked.display(),
+        profile.display()
+    );
+    let failed = with_umask(command(&sync, &cases, &args)?, 0o022)?;
+    assert!(moved.is_dir(), "{failed:?}");
+    assert_eq!(failed.code, Some(1), "{failed:?}");
+    assert!(fs::read_to_string(unit(&sync))?.contains("\nUMask=0077\n"));
+    assert_eq!(
+        fs::read_to_string(sync.home.path().join("masks"))?,
+        "0077\n0022\n0077\n"
+    );
+    assert_eq!(state(&sync, &cases)?, ON);
+    Ok(())
+}
+
+#[test]
+fn rollback_handles_a_failed_disable_or_permission_reload() -> io::Result<()> {
+    for fail_reload in [false, true] {
+        let sync = installed(371)?;
+        let parked = allowed_profile(&sync)?;
+        let args = ["autostart", "on"];
+        let on = command(&sync, &working(&sync, ""), &args)?;
+        assert_eq!(with_umask(on, 0o077)?.code, Some(0));
+        let file = unit(&sync);
+        let link = sync.home.path().join(WANTS).join(file.file_name().unwrap());
+        fs::remove_file(&link)?;
+        let profile = sync.profile();
+        let cases = format!(
+            " daemon-reload) if [ -e \"$HOME/enabled\" ] && {fail_reload}; then exit 1; fi;;
+              enable) touch \"$HOME/enabled\"; ln -s '{}' '{}'; mv '{}' '{}' && mv '{}' '{}';;
+              disable) exit 1;;",
+            file.display(),
+            link.display(),
+            profile.display(),
+            profile.with_extension("moved").display(),
+            parked.display(),
+            profile.display()
+        );
+        let failed = with_umask(command(&sync, &cases, &args)?, 0o022)?;
+        assert_eq!(failed.code, Some(1), "{failed:?}");
+        assert!(failed.err.contains("profile changed"), "{failed:?}");
+        assert!(!link.is_symlink(), "left the disabled service enabled");
+        assert!(fs::read_to_string(file)?.contains("\nUMask=0077\n"));
+        assert_eq!(
+            failed.err.contains("systemctl --user daemon-reload"),
+            fail_reload,
+            "{failed:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_reload_cannot_delete_a_later_registration() -> io::Result<()> {
+    let sync = installed(369)?;
+    let file = unit(&sync);
+    let cases = format!(
+        " daemon-reload) echo later > '{0}.later' && mv '{0}.later' '{0}'; exit 1;;",
+        file.display()
+    );
+    let failed = with_systemd(&sync, &cases, &["autostart", "on"])?;
+    assert_eq!(failed.code, Some(1), "{failed:?}");
+    assert_eq!(fs::read(file)?, b"later\n");
+    Ok(())
+}
+
+#[test]
+fn changing_a_stopped_mask_never_overwrites_a_later_registration() -> io::Result<()> {
+    for step in ["protected", "relaxed", "enable"] {
+        let sync = installed(370)?;
+        let args = ["autostart", "on"];
+        let on = command(&sync, &working(&sync, ""), &args)?;
+        assert_eq!(with_umask(on, 0o077)?.code, Some(0));
+        let file = unit(&sync);
+        let cases = format!(
+            " daemon-reload|enable)
+              step=enable
+              if [ \"$2\" = daemon-reload ]; then
+                step=protected
+                grep -q '^UMask=0022$' '{0}' && step=relaxed
+              fi
+              [ \"$step\" = {step} ] || exit 0
+              echo later > '{0}.later' && mv '{0}.later' '{0}'
+              [ \"$step\" = protected ];;",
+            file.display()
+        );
+        let failed = with_umask(command(&sync, &cases, &args)?, 0o022)?;
+        assert_eq!(failed.code, Some(1), "{step}: {failed:?}");
+        assert_eq!(fs::read(&file)?, b"later\n", "{step}");
     }
     Ok(())
 }
@@ -384,6 +492,283 @@ fn handover_keeps_a_more_restrictive_daemon_umask() -> io::Result<()> {
 }
 
 #[test]
+fn a_handover_stops_when_the_profile_changes_during_the_stopped_check() -> io::Result<()> {
+    let sync = installed(100)?;
+    let parked = allowed_profile(&sync)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    let (moved, _) = swap_on_daemon_call(&sync, "--is-stopped", 2, &parked)?;
+    let systemd = working(&sync, "");
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert!(
+        !sync.root.join("active").exists(),
+        "the login manager started Sync"
+    );
+    assert_eq!(fs::read(sync.profile().join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&sync.profile())?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_profile_swap_at_enable_rolls_back_only_a_new_login_service() -> io::Result<()> {
+    for (existing, enabled, replaced) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let sync = installed(109)?;
+        let parked = allowed_profile(&sync)?;
+        fs::write(parked.join("login.promised"), "sentinel")?;
+        let lock = fs::read(parked.join("owner.lock"))?;
+        sync.start()?;
+        let original = sync.services()?;
+        let file = unit(&sync);
+        let link = sync.home.path().join(WANTS).join(file.file_name().unwrap());
+        if existing {
+            fs::create_dir_all(link.parent().unwrap())?;
+            fs::write(&file, "UMask=0077\n")?;
+        }
+        if enabled {
+            symlink(&file, &link)?;
+        }
+        let profile = sync.profile();
+        let moved = profile.with_extension("moved");
+        let mut swap = format!(
+            "mv '{}' '{}' && mv '{}' '{}'",
+            profile.display(),
+            moved.display(),
+            parked.display(),
+            profile.display()
+        );
+        if replaced {
+            swap.push_str(&format!(
+                "\n rm '{}' && echo later > '{}'",
+                file.display(),
+                file.display()
+            ));
+        }
+        let systemd = format!(
+            "{}\n disable) rm -f '{}';;",
+            working(&sync, &swap),
+            link.display()
+        );
+        let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+        assert!(moved.is_dir(), "{on:?}");
+        fs::rename(&profile, &parked)?;
+        fs::rename(&moved, &profile)?;
+        assert_eq!(on.code, Some(1), "{on:?}");
+        assert!(on.err.contains("moved or changed"), "{on:?}");
+        assert_eq!(sync.services()?, original);
+        assert_eq!(fs::read(parked.join("owner.lock"))?, lock);
+        assert_eq!(fs::read(parked.join("login.promised"))?, b"sentinel");
+        assert_eq!(file.try_exists()?, existing || replaced);
+        assert_eq!(link.is_symlink(), enabled || replaced);
+        if replaced {
+            assert_eq!(fs::read(&file)?, b"later\n");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_manager_query_cannot_redirect_handover_to_another_running_profile() -> io::Result<()> {
+    let sync = installed(107)?;
+    let other = installed(108)?;
+    sync.start()?;
+    other.start()?;
+    let original = sync.services()?;
+    let replacement = other.services()?;
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let swap = format!(
+        "mv '{}' '{}' && mv '{}' '{}'",
+        profile.display(),
+        moved.display(),
+        other.profile().display(),
+        profile.display()
+    );
+    let systemd = at(&working(&sync, ""), "is-active", &swap);
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert!(moved.is_dir(), "manager query did not run: {on:?}");
+    fs::rename(&profile, other.profile())?;
+    fs::rename(&moved, &profile)?;
+    assert_eq!(other.services()?, replacement, "signaled the replacement");
+    assert_eq!(sync.services()?, original);
+    assert!(!unit(&sync).try_exists()?);
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert!(!sync.root.join("active").exists());
+    assert!(!launch_guard(&sync).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn the_login_manager_cannot_start_a_replacement_profile() -> io::Result<()> {
+    let sync = installed(101)?;
+    let parked = allowed_profile(&sync)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let swapped = sync.root.join("swapped");
+    let swap = format!(
+        "touch '{}'; mv '{}' '{}'; mv '{}' '{}'",
+        swapped.display(),
+        profile.display(),
+        moved.display(),
+        parked.display(),
+        profile.display()
+    );
+    let socket = profile.join(sync_client::SOCKET);
+    let base = working(&sync, "");
+    let old = "--background > /dev/null 2>&1 &;;";
+    let started = format!(
+        "--background > /dev/null 2>&1 & child=$!; i=0; while [ $i -lt 100 ] && kill -0 $child 2>/dev/null; do [ -S '{}' ] && break; i=$((i+1)); sleep 0.01; done;;",
+        socket.display()
+    );
+    let base = base.replace(old, &started);
+    assert_ne!(base, working(&sync, ""), "the start case changed");
+    let systemd = at(&base, "start", &swap);
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert!(swapped.exists());
+    assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&profile)?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_handover_keeps_its_pin_before_recovery_side_effects() -> io::Result<()> {
+    let sync = installed(102)?;
+    let parked = allowed_profile(&sync)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    let (moved, _) = swap_on_daemon_call(&sync, "--is-stopped", 1, &parked)?;
+    let systemd = working(&sync, "");
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert!(!unit(&sync).try_exists()?, "left a new login service");
+    assert!(!sync.root.join("active").exists(), "recovery started Sync");
+    assert_eq!(fs::read(sync.profile().join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&sync.profile())?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_replacement_promise_sentinel_survives_a_failed_handover() -> io::Result<()> {
+    let sync = installed(103)?;
+    let parked = allowed_profile(&sync)?;
+    fs::write(parked.join("login.promised"), "replacement sentinel")?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    let (moved, _) = swap_on_daemon_call(&sync, "--is-stopped", 1, &parked)?;
+    let systemd = working(&sync, "");
+    let on = with_systemd(&sync, &systemd, &["autostart", "on"])?;
+    assert_eq!(on.code, Some(1), "{on:?}");
+    assert!(on.err.contains("moved or changed"), "{on:?}");
+    assert_eq!(
+        fs::read_to_string(sync.profile().join("login.promised"))?,
+        "replacement sentinel"
+    );
+    assert!(!moved.join("login.promised").try_exists()?);
+    assert_eq!(fs::read(sync.profile().join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&sync.profile())?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?.len(), 32);
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_unpinned_background_daemon_does_not_consume_the_handover_guard() -> io::Result<()> {
+    let sync = installed(104)?;
+    sync.start()?;
+    sync.stop()?;
+    let profile = sync.profile();
+    let profile_meta = fs::metadata(&profile)?;
+    let lock_meta = fs::metadata(profile.join("owner.lock"))?;
+    let pin = sync_client::LaunchPin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let guard = sync_client::guard_launch(&profile, pin)?;
+    let token = sync_client::launch_file(&profile)?
+        .ok_or_else(|| io::Error::other("the launch guard was not written"))?;
+    assert_eq!(token.pin, pin);
+    let mut daemon = sync.command("sync-daemon");
+    daemon.arg(&profile).arg("--background");
+    assert_eq!(answer(daemon.spawn()?)?.code, Some(0));
+    assert_eq!(sync_client::launch_file(&profile)?, Some(token));
+    assert!(launch_guard(&sync).try_exists()?);
+    guard.keep();
+    let mut retry = sync.command("sync-daemon");
+    let mut retry = retry.arg(&profile).arg("--background").spawn()?;
+    wait("the manager retry stayed", || {
+        Ok(retry.try_wait()?.is_some())
+    })?;
+    assert_eq!(answer(retry)?.code, Some(0));
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_stale_manager_guard_refuses_a_replacement_profile() -> io::Result<()> {
+    let sync = installed(105)?;
+    let parked = allowed_profile(&sync)?;
+    let parked_lock = fs::read(parked.join("owner.lock"))?;
+    assert!(!saved_stopped(&parked)?);
+    sync.start()?;
+    sync.kill()?;
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let profile_meta = fs::metadata(&profile)?;
+    let lock_meta = fs::metadata(profile.join("owner.lock"))?;
+    let pin = sync_client::LaunchPin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let guard = sync_client::guard_launch(&profile, pin)?;
+    guard.keep();
+    fs::rename(&profile, &moved)?;
+    fs::rename(&parked, &profile)?;
+    let mut daemon = sync.command("sync-daemon");
+    daemon.arg(&profile).arg("--background");
+    let mut daemon = daemon.spawn()?;
+    wait("the late manager stayed", || {
+        Ok(daemon.try_wait()?.is_some())
+    })?;
+    assert_eq!(answer(daemon)?.code, Some(0));
+    assert!(!launch_guard(&sync).try_exists()?);
+    assert_eq!(fs::read(profile.join("owner.lock"))?, parked_lock);
+    assert!(!saved_stopped(&profile)?);
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn another_registration_cannot_relax_a_pending_umask() -> io::Result<()> {
     let sync = installed(39)?;
     let cases = working(&sync, "");
@@ -518,8 +903,63 @@ fn working(sync: &Installed, before: &str) -> String {
         " is-active) [ -e '{active}' ] && echo active || {{ echo inactive; exit 3; }};;
  enable) {before}
   echo enable >> '{active}-calls'; mkdir -p '{wants}'; ln -sf ../unit '{wants}/{link}';;
- start) touch '{active}'; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
+ start) touch '{active}'; mask=$(sed -n 's/^UMask=//p' \"$HOME/.config/systemd/user/{link}\" 2>/dev/null); [ -n \"$mask\" ] && umask \"$mask\"; '{program}' '{profile}' --background > /dev/null 2>&1 &;;"
     )
+}
+
+fn saved_stopped(profile: &Path) -> io::Result<bool> {
+    let db =
+        rusqlite::Connection::open(profile.join("runtime.sqlite")).map_err(io::Error::other)?;
+    db.query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
+        .map_err(io::Error::other)
+}
+
+fn allowed_profile(sync: &Installed) -> io::Result<PathBuf> {
+    let profile = sync.profile();
+    let parked = profile.with_extension("parked");
+    sync.start()?;
+    sync.kill()?;
+    assert!(!saved_stopped(&profile)?);
+    fs::rename(&profile, &parked)?;
+    Ok(parked)
+}
+
+fn swap_on_daemon_call(
+    sync: &Installed,
+    flag: &str,
+    call: u32,
+    parked: &Path,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("sync-daemon-real");
+    let profile = sync.profile();
+    let moved = profile.with_extension("moved");
+    let swapped = sync.root.join("swapped");
+    let calls = sync.root.join("flag-calls");
+    let (profile_text, moved_text, parked_text, swapped_text, calls_text, real_text) = (
+        profile.display().to_string(),
+        moved.display().to_string(),
+        parked.display().to_string(),
+        swapped.display().to_string(),
+        calls.display().to_string(),
+        real.display().to_string(),
+    );
+    fs::rename(&program, &real)?;
+    script(
+        &program,
+        &format!(
+            "if [ \"$2\" = '{flag}' ]; then\n             n=0\n             [ -f '{calls_text}' ] && n=$(cat '{calls_text}')\n             n=$((n+1))\n             echo \"$n\" > '{calls_text}'\n             if [ \"$n\" = {call} ] && [ ! -e '{swapped_text}' ]; then\n             touch '{swapped_text}'\n             mv '{profile_text}' '{moved_text}'\n             mv '{parked_text}' '{profile_text}'\n             fi\n             fi\n             exec '{real_text}' \"$@\""
+        ),
+    )?;
+    Ok((moved, real))
+}
+
+fn launch_guard(sync: &Installed) -> PathBuf {
+    let profile = sync.profile();
+    let mut name = std::ffi::OsString::from(".");
+    name.push(profile.file_name().unwrap_or_default());
+    name.push(".launch");
+    profile.with_file_name(name)
 }
 
 /// A signed-in Sync, and `/Movies` and `/Music` on put.io with one file each.
@@ -723,6 +1163,41 @@ fn a_promise_outlives_a_start_in_another_session() -> io::Result<()> {
     let broken = sync.home.path().join("broken");
     fs::write(&broken, "")?;
     sync.kill()?;
+    let started = start("unix:path=/tmp/dbus-own")?;
+    assert_eq!(started, done(&format!("Sync is running. {CLOSE}{OWN}")));
+    fs::remove_file(broken)?;
+    sync.kill()?;
+    let started = start("unix:path=/run/bus")?;
+    assert_eq!(started, done(&format!("Sync is running.\n{ENDS}")));
+    let state = state(&sync, &systemd)?;
+    assert_eq!(state, ON);
+    Ok(())
+}
+
+#[test]
+fn a_promise_outlives_a_start_after_a_peer_vanishes() -> io::Result<()> {
+    let (sync, _) = signed_in(63, 10)?;
+    let systemd = on_a_bus(&sync);
+    let kill = at(&working(&sync, ""), "enable", "kill -s KILL $PPID; exit 1");
+    let killed = with_systemd(&sync, &kill, &["add", "/Movies", "~/Movies", "--yes"])?;
+    assert_eq!(killed.code, None, "{killed:?}");
+    let start = |bus: &str| {
+        // systemd cannot start its service either, so the client does.
+        let systemd = systemd.replace(" start)", " start) [ -e \"$HOME/broken\" ] && exit 1;");
+        answer(
+            command(&sync, &systemd, &["start"])?
+                .env(BUS, bus)
+                .spawn()?,
+        )
+    };
+    let broken = sync.home.path().join("broken");
+    fs::write(&broken, "")?;
+    sync.kill()?;
+    // The listener belongs to a parent that exits before the connection is
+    // accepted, so start sees a peer that is already gone.
+    let mut ghost = sync.command("putio-sync");
+    ghost.arg("other-version").arg(sync.profile()).arg("vanish");
+    assert_eq!(answer(ghost.spawn()?)?.code, Some(0));
     let started = start("unix:path=/tmp/dbus-own")?;
     assert_eq!(started, done(&format!("Sync is running. {CLOSE}{OWN}")));
     fs::remove_file(broken)?;
@@ -1160,6 +1635,63 @@ fn a_stop_during_the_handover_is_no_failure_of_add() -> io::Result<()> {
         assert_eq!(state, ON, "{point}");
         assert_eq!(sync.cli(&["status"])?, off(OFF));
     }
+    Ok(())
+}
+
+#[test]
+fn a_stop_during_the_handover_is_not_cleared() -> io::Result<()> {
+    let (sync, _) = signed_in(78, 10)?;
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("sync-daemon-real");
+    fs::rename(&program, &real)?;
+    let client = sync.root.join("putio-sync");
+    script(
+        &program,
+        &format!(
+            "[ \"$2\" = --is-stopped ] && [ ! -e \"$HOME/stop-raced\" ] && {{\n touch \"$HOME/stop-raced\"\n '{}' stop > /dev/null\n}}\nexec '{}' \"$@\"",
+            client.display(),
+            real.display()
+        ),
+    )?;
+    let systemd = working(&sync, "");
+    let add = ["add", "/Movies", "~/Movies", "--yes"];
+    let added = with_systemd(&sync, &systemd, &add)?;
+    let end = format!("{MOVIES}{PLAN}Added. {OFF}");
+    assert_eq!(added, done(&end));
+    assert_eq!(state(&sync, "")?, ON);
+    assert_eq!(sync.cli(&["status"])?, off(OFF));
+    assert!(sync.services()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_handover_saves_no_stop() -> io::Result<()> {
+    let (sync, _) = signed_in(79, 10)?;
+    let program = sync.root.join("sync-daemon");
+    let real = sync.root.join("sync-daemon-real");
+    fs::rename(&program, &real)?;
+    script(
+        &program,
+        &format!(
+            "if [ \"$2\" = --is-stopped ] && [ ! -e \"$HOME/handover-killed\" ]; then\n touch \"$HOME/handover-killed\"\n kill -s KILL $PPID\nfi\nexec '{}' \"$@\"",
+            real.display()
+        ),
+    )?;
+    let systemd = working(&sync, "");
+    let add = ["add", "/Movies", "~/Movies", "--yes"];
+    let mut command = command(&sync, &systemd, &add)?;
+    let output = command.spawn()?.wait_with_output()?;
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+    assert_eq!(sync.cli(&["status"])?, off(IDLE));
+    assert_eq!(
+        fs::read(sync.profile().join("owner.lock"))?.len(),
+        32,
+        "the interrupted handover saved Stop"
+    );
+    assert!(sync.services()?.is_empty());
+    let started = with_systemd(&sync, &systemd, &["start"])?;
+    assert_eq!(started.code, Some(0), "{started:?}");
+    sync.settles("no service after the interrupted handover", 1)?;
     Ok(())
 }
 

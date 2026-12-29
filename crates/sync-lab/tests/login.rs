@@ -55,19 +55,26 @@ fn lingers() -> io::Result<bool> {
 }
 
 impl Login {
+    /// The exports that the login service cannot pass on.
+    fn lab_exports(&self) -> String {
+        let mut exports = String::new();
+        for (name, value) in self.sync.command("sync-daemon").get_envs() {
+            let value = value.unwrap_or_default().to_string_lossy();
+            let name = name.to_string_lossy();
+            if name.starts_with("SYNC_LAB") {
+                exports.push_str(&format!("export {name}='{value}'\n"));
+            }
+        }
+        exports
+    }
+
     /// The login service passes no lab settings on, so a script next to the client adds them.
     fn wrap(&self) -> io::Result<()> {
         let daemon = self.sync.root.join("sync-daemon");
         let real = self.sync.root.join("sync-daemon-real");
         fs::rename(&daemon, &real)?;
         let mut script = "#!/bin/sh\n".to_owned();
-        for (name, value) in self.sync.command("sync-daemon").get_envs() {
-            let value = value.unwrap_or_default().to_string_lossy();
-            let name = name.to_string_lossy();
-            if name.starts_with("SYNC_LAB") {
-                script.push_str(&format!("export {name}='{value}'\n"));
-            }
-        }
+        script.push_str(&self.lab_exports());
         let real = real.display();
         script.push_str(&format!("exec '{real}' \"$@\"\n"));
         fs::write(&daemon, script)?;
@@ -213,13 +220,14 @@ impl Login {
 
 impl Login {
     /// Let the login service run another version, and install this one in another folder.
-    fn earlier_version(&mut self, word: &str) -> io::Result<String> {
+    fn earlier_version(&mut self, word: &str, version: &str) -> io::Result<String> {
         let service = self.running("no service before an update")?;
         let root = self.sync.root.clone();
         let client = root.join("putio-sync").display().to_string();
         let real = root.join("sync-daemon-real");
         let script = format!(
-            "#!/bin/sh\n[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" 1\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n{}[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" {version}\nexec '{}' \"$@\"\n",
+            self.lab_exports(),
             real.display()
         );
         let daemon = root.join("sync-daemon");
@@ -245,6 +253,73 @@ impl Login {
         self.wrap()?;
         Ok(client)
     }
+}
+
+#[cfg(target_os = "macos")]
+impl Login {
+    /// An older service without a claim is refused by Start and Stop. Quitting it
+    /// by hand, as the message names, lets the current service start again.
+    fn refuses_unverified_version(&mut self, word: &str) -> io::Result<()> {
+        let service = self.running("no service before an old version")?;
+        let root = self.sync.root.clone();
+        let client = root.join("putio-sync").display().to_string();
+        let real = root.join("sync-daemon-real");
+        let daemon = root.join("sync-daemon");
+        let original = fs::read(&daemon)?;
+        let script = format!(
+            "#!/bin/sh\n{}[ \"$2\" = --background ] && exec '{client}' other-version \"$1\" 1\nexec '{}' \"$@\"\n",
+            self.lab_exports(),
+            real.display()
+        );
+        fs::write(&daemon, script)?;
+        end(&[service]);
+        wait("no unverified version", || {
+            Ok(self.cli(&["status"])?.err.contains("Another version"))
+        })?;
+        assert!(self.supervised()? && alive(&client)?);
+        let profile = self.sync.profile();
+        let lock = profile.join("owner.lock");
+        let original_lock = fs::read(&lock)?;
+        let refused = self.cli(&[word])?;
+        assert_eq!(refused.code, Some(1), "{word}: {refused:?}");
+        assert!(
+            refused.err.contains("Transfers may continue"),
+            "{word}: {refused:?}"
+        );
+        assert!(
+            refused.err.contains("Activity Monitor"),
+            "{word}: {refused:?}"
+        );
+        assert!(
+            alive(&client)?,
+            "{word}: the unverified service was signaled"
+        );
+        assert_eq!(
+            fs::read(&lock)?,
+            original_lock,
+            "{word}: the unverified owner marker changed"
+        );
+        fs::write(&daemon, &original)?;
+        let old = process_ids(&format!("{client} other-version"))?;
+        end(&old);
+        let recovered = self.running("no service after manual recovery")?;
+        wait("the old service still runs", || Ok(!alive(&client)?))?;
+        assert_eq!(self.state()?, "Installed");
+        assert_eq!(self.running("no service after manual recovery")?, recovered);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_ids(needle: &str) -> io::Result<Vec<i32>> {
+    let list = Process::new("ps").args(["-axwwo", "pid=,args="]).output()?;
+    assert!(list.status.success());
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    Ok(list
+        .lines()
+        .filter(|line| line.contains(needle))
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect())
 }
 
 impl Login {
@@ -720,7 +795,10 @@ fn sync_follows_the_login_until_the_user_stops_it() -> io::Result<()> {
     }
 
     for word in ["start", "stop"] {
-        let earlier = login.earlier_version(word)?;
+        #[cfg(target_os = "macos")]
+        login.refuses_unverified_version(word)?;
+        let version = if cfg!(target_os = "macos") { "24" } else { "1" };
+        let earlier = login.earlier_version(word, version)?;
         assert_eq!(login.state()?, "Outdated");
         login.ok(&[word])?;
         if word == "stop" {

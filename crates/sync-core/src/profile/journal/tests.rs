@@ -519,3 +519,475 @@ fn a_folder_that_is_not_recognized_can_be_the_right_one_later() -> io::Result<()
     drop(Profile::open(dir.path())?);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+fn claim_lock_of(path: &Path) -> io::Result<libc::flock> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut pipe = [0; 2];
+    // SAFETY: pipe receives two new descriptors.
+    if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the child only calls async-signal-safe descriptor operations.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: both descriptors came from pipe above.
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        return Err(error);
+    }
+    if child == 0 {
+        // SAFETY: the child uses only the preallocated path and descriptors.
+        unsafe {
+            libc::close(pipe[0]);
+            let fd = libc::open(path.as_ptr(), libc::O_RDONLY);
+            let mut lock = std::mem::zeroed::<libc::flock>();
+            lock.l_type = libc::F_WRLCK as libc::c_short;
+            lock.l_whence = libc::SEEK_SET as libc::c_short;
+            let result = if fd >= 0 {
+                let result = libc::fcntl(fd, libc::F_GETLK, &mut lock);
+                libc::close(fd);
+                result
+            } else {
+                -1
+            };
+            if result == 0 {
+                let bytes = std::slice::from_raw_parts(
+                    (&lock as *const libc::flock).cast::<u8>(),
+                    std::mem::size_of::<libc::flock>(),
+                );
+                let mut written = 0;
+                while written < bytes.len() {
+                    let count = libc::write(
+                        pipe[1],
+                        bytes[written..].as_ptr().cast(),
+                        bytes.len() - written,
+                    );
+                    if count <= 0 {
+                        break;
+                    }
+                    written += count as usize;
+                }
+            }
+            libc::close(pipe[1]);
+            libc::_exit(if result == 0 { 0 } else { 1 });
+        }
+    }
+    // SAFETY: the parent reads the fixed-size lock result and waits for its child.
+    unsafe {
+        libc::close(pipe[1]);
+    }
+    let mut lock = MaybeUninit::<libc::flock>::uninit();
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            lock.as_mut_ptr().cast::<u8>(),
+            std::mem::size_of::<libc::flock>(),
+        )
+    };
+    let mut got = 0;
+    while got < bytes.len() {
+        let count =
+            unsafe { libc::read(pipe[0], bytes[got..].as_mut_ptr().cast(), bytes.len() - got) };
+        if count <= 0 {
+            break;
+        }
+        got += count as usize;
+    }
+    unsafe {
+        libc::close(pipe[0]);
+    }
+    let mut status = 0;
+    let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+    assert_eq!(waited, child);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "claim probe failed"
+    );
+    assert_eq!(got, bytes.len());
+    // SAFETY: the child wrote a complete libc::flock value.
+    Ok(unsafe { lock.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_profile_holds_a_posix_claim_lock_for_its_lifetime() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "download_limit_kib = 100\n")?;
+    let profile = Profile::open(dir.path())?;
+    let claim = dir.path().join("owner.claim");
+    let lock = claim_lock_of(&claim)?;
+    assert_eq!(lock.l_type, libc::F_WRLCK as libc::c_short);
+    assert_eq!(lock.l_pid, std::process::id() as i32);
+    profile.stop(true)?;
+    profile.stop(false)?;
+    let _ = profile.runtime()?;
+    let again = claim_lock_of(&claim)?;
+    assert_eq!(again.l_type, libc::F_WRLCK as libc::c_short);
+    assert_eq!(again.l_pid, std::process::id() as i32);
+    drop(profile);
+    let gone = claim_lock_of(&claim)?;
+    assert_eq!(gone.l_type, libc::F_UNLCK as libc::c_short);
+    Ok(())
+}
+
+#[test]
+fn mark_stop_holds_exclusive_ownership_while_it_marks() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::mpsc;
+    use std::thread;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "download_limit_kib = 100\n")?;
+    drop(Profile::open(dir.path())?);
+    let profile_meta = fs::metadata(dir.path())?;
+    let lock_meta = fs::metadata(dir.path().join("owner.lock"))?;
+    let expected = crate::profile::MarkStop {
+        peer: 0,
+        peer_start: None,
+        #[cfg(target_os = "macos")]
+        token: [0; 8],
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let root = dir.path().to_owned();
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        super::mark_stop_until(
+            &root,
+            expected,
+            move || {
+                paused_tx
+                    .send(())
+                    .map_err(|_| io::Error::other("pause receiver closed"))?;
+                go_rx
+                    .recv()
+                    .map_err(|_| io::Error::other("resume sender closed"))?;
+                Ok(())
+            },
+            || Ok(()),
+        )
+    });
+    assert!(
+        paused_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "mark_stop did not reach the identity boundary"
+    );
+    let replacement = Profile::open(dir.path());
+    assert_eq!(
+        replacement
+            .err()
+            .expect("a second owner opened the profile")
+            .kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    go_tx.send(()).map_err(io::Error::other)?;
+    handle.join().unwrap()?;
+    assert_eq!(
+        fs::metadata(dir.path().join("owner.lock"))?.len(),
+        33,
+        "the pending Stop marker was not written"
+    );
+    let reopened = Profile::open(dir.path())?;
+    assert!(
+        reopened.runtime()?.1,
+        "the pending marker did not save Stop"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pinned_emergency_stop_reports_moves_even_when_sqlite_says_running() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = profile()?;
+    let root = dir.path();
+    let lock = root.join("owner.lock");
+    let folder = fs::metadata(root)?;
+    let owner = fs::metadata(&lock)?;
+    let pin = crate::profile::ProfilePin {
+        profile_dev: folder.dev(),
+        profile_ino: folder.ino(),
+        lock_dev: owner.dev(),
+        lock_ino: owner.ino(),
+    };
+    assert_eq!(owner.len(), 32);
+    fs::OpenOptions::new().write(true).open(lock)?.set_len(33)?;
+    let db = database(root);
+    assert!(!super::stopped(&db)?);
+    // Offline status only checks for a row. It must not decode paths.
+    db.execute_batch(
+        "DROP TABLE IF EXISTS scheduled_moves;
+         CREATE TABLE scheduled_moves AS SELECT 1;
+         PRAGMA user_version=9;",
+    )
+    .unwrap();
+    let saved = super::saved_stop_pinned(root, pin, None)?;
+    assert!(saved.stopped && saved.pending_move?);
+    db.execute_batch("DROP TABLE scheduled_moves").unwrap();
+    let damaged = super::saved_stop_pinned(root, pin, None)?;
+    assert!(damaged.stopped && damaged.pending_move.is_err());
+    Ok(())
+}
+
+#[test]
+fn a_pinned_saved_stop_requires_the_database_identity() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = profile()?;
+    let profile_meta = fs::metadata(dir.path())?;
+    let lock_meta = fs::metadata(dir.path().join("owner.lock"))?;
+    let pin = crate::profile::ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    assert!(!super::saved_stop_pinned(dir.path(), pin, None)?.stopped);
+    super::saved_stop_pinned(dir.path(), pin, Some(true))?;
+    assert!(super::saved_stop_pinned(dir.path(), pin, None)?.stopped);
+    database(dir.path())
+        .execute("UPDATE runtime SET id=?1", [SECOND])
+        .unwrap();
+    assert!(
+        super::saved_stop_pinned(dir.path(), pin, None).is_err(),
+        "a pinned profile accepted another database"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pinned_open_refuses_a_replacement_folder_before_the_first_launch() -> io::Result<()> {
+    use crate::profile::ProfilePin;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let base = tempfile::tempdir()?;
+    let root = base.path().join("profile");
+    fs::create_dir(&root)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("owner.lock"))?;
+    drop(lock);
+    let profile_meta = fs::metadata(&root)?;
+    let lock_meta = fs::metadata(root.join("owner.lock"))?;
+    let pin = ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let moved = base.path().join("moved");
+    fs::rename(&root, &moved)?;
+    fs::create_dir(&root)?;
+    fs::write(root.join("config.toml"), "keep me\n")?;
+    fs::write(root.join("login.promised"), "replacement sentinel")?;
+    let error = Profile::open_pinned(&root, pin)
+        .err()
+        .expect("open accepted a replacement folder");
+    assert!(error.to_string().contains("moved or changed"), "{error}");
+    assert_eq!(fs::read_to_string(root.join("config.toml"))?, "keep me\n");
+    assert_eq!(
+        fs::read_to_string(root.join("login.promised"))?,
+        "replacement sentinel"
+    );
+    assert!(!root.join("owner.lock").try_exists()?);
+    assert!(!root.join("sync.db").try_exists()?);
+    assert!(!root.join("runtime.sqlite").try_exists()?);
+    assert!(!moved.join("config.toml").try_exists()?);
+    assert!(!moved.join("runtime.sqlite").try_exists()?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?, Vec::<u8>::new());
+    Ok(())
+}
+
+#[test]
+fn a_pinned_open_completes_a_failed_first_launch_only_on_the_pinned_folder() -> io::Result<()> {
+    use crate::profile::ProfilePin;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let base = tempfile::tempdir()?;
+    let root = base.path().join("profile");
+    fs::create_dir(&root)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("owner.lock"))?;
+    drop(lock);
+    let profile_meta = fs::metadata(&root)?;
+    let lock_meta = fs::metadata(root.join("owner.lock"))?;
+    let pin = ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let profile = Profile::open_pinned(&root, pin)?;
+    assert!(!profile.runtime()?.1);
+    drop(profile);
+    assert!(root.join("config.toml").is_file());
+    assert!(root.join("sync.db").is_file());
+    assert!(root.join("runtime.sqlite").is_file());
+    assert_eq!(fs::metadata(root.join("owner.lock"))?.len(), 32);
+    Ok(())
+}
+
+#[test]
+fn a_pinned_open_refuses_a_replaced_owner_lock_before_mutation() -> io::Result<()> {
+    use crate::profile::ProfilePin;
+    use std::os::unix::fs::MetadataExt;
+    let dir = profile()?;
+    let profile_meta = fs::metadata(dir.path())?;
+    // The client holds the original open across the exchange and the final helper.
+    // Without it the filesystem can immediately recycle the unlinked inode.
+    let held = fs::File::open(dir.path().join("owner.lock"))?;
+    let lock_meta = held.metadata()?;
+    let pin = ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let owner = dir.path().join("owner.lock");
+    fs::remove_file(&owner)?;
+    fs::write(&owner, b"another lock")?;
+    assert_ne!(owner.metadata()?.ino(), held.metadata()?.ino());
+    let database_before = fs::read(dir.path().join("runtime.sqlite"))?;
+    let error = Profile::open_pinned(dir.path(), pin)
+        .err()
+        .expect("open accepted a replacement owner lock");
+    assert!(error.to_string().contains("moved or changed"), "{error}");
+    assert_eq!(fs::read(&owner)?, b"another lock");
+    assert_eq!(
+        fs::read(dir.path().join("runtime.sqlite"))?,
+        database_before
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pinned_open_checks_again_after_the_schema_boundary() -> io::Result<()> {
+    use crate::profile::ProfilePin;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let base = tempfile::tempdir()?;
+    let root = base.path().join("profile");
+    fs::create_dir(&root)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("owner.lock"))?;
+    drop(lock);
+    let profile_meta = fs::metadata(&root)?;
+    let lock_meta = fs::metadata(root.join("owner.lock"))?;
+    let pin = ProfilePin {
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let moved = base.path().join("moved");
+    let error = Profile::open_with_pinned(&root, pin, |step| {
+        if step == Boundary::SchemaCommitted {
+            fs::rename(&root, &moved)?;
+            fs::create_dir(&root)?;
+            fs::write(root.join("config.toml"), "keep me\n")?;
+            fs::write(root.join("login.promised"), "replacement sentinel")?;
+        }
+        Ok(())
+    })
+    .err()
+    .expect("pinned open accepted a replacement at the boundary");
+    assert!(error.to_string().contains("moved or changed"), "{error}");
+    assert_eq!(fs::read_to_string(root.join("config.toml"))?, "keep me\n");
+    assert_eq!(
+        fs::read_to_string(root.join("login.promised"))?,
+        "replacement sentinel"
+    );
+    assert!(!root.join("owner.lock").try_exists()?);
+    assert!(!root.join("runtime.sqlite").try_exists()?);
+    assert_eq!(fs::read(moved.join("owner.lock"))?, Vec::<u8>::new());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mark_stop_marks_when_the_old_owner_exits_before_the_contention_check() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "download_limit_kib = 100\n")?;
+    drop(Profile::open(dir.path())?);
+    let profile_meta = fs::metadata(dir.path())?;
+    let lock_meta = fs::metadata(dir.path().join("owner.lock"))?;
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("owner.lock"))?;
+    holder.lock()?;
+    let mut owner = Command::new("sleep").arg("30").spawn()?;
+    let pid = i32::try_from(owner.id()).map_err(io::Error::other)?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
+    let start = fields
+        .split_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let expected = crate::profile::MarkStop {
+        peer: pid,
+        peer_start: Some(start),
+        profile_dev: profile_meta.dev(),
+        profile_ino: profile_meta.ino(),
+        lock_dev: lock_meta.dev(),
+        lock_ino: lock_meta.ino(),
+    };
+    let root = dir.path().to_owned();
+    let (blocked_tx, blocked_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut holder = Some(holder);
+        super::mark_stop_until(
+            &root,
+            expected,
+            || Ok(()),
+            move || {
+                blocked_tx
+                    .send(())
+                    .map_err(|_| io::Error::other("blocked receiver closed"))?;
+                go_rx
+                    .recv()
+                    .map_err(|_| io::Error::other("resume sender closed"))?;
+                owner.kill()?;
+                owner.wait()?;
+                drop(holder.take());
+                Ok(())
+            },
+        )
+    });
+    assert!(
+        blocked_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "mark_stop did not reach the contention boundary"
+    );
+    go_tx.send(()).map_err(io::Error::other)?;
+    handle.join().unwrap()?;
+    assert_eq!(
+        fs::metadata(dir.path().join("owner.lock"))?.len(),
+        33,
+        "the old owner's normal exit was mistaken for a replacement"
+    );
+    let reopened = Profile::open(dir.path())?;
+    assert!(
+        reopened.runtime()?.1,
+        "the pending marker did not save Stop"
+    );
+    Ok(())
+}

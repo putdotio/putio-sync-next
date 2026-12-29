@@ -8,7 +8,9 @@ use serde::{
 };
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 24;
+// From v25, End terminates the service even when saving Stop fails. A v24
+// service could keep transferring after an error, including under a database lock.
+pub const VERSION: u16 = 25;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -22,14 +24,24 @@ impl std::fmt::Display for OtherVersion {
 
 impl std::error::Error for OtherVersion {}
 
-/// Whether the other side has a later version than this program.
-pub fn newer(error: &io::Error) -> bool {
+/// The version that the other side reported in a version mismatch.
+pub fn other_version(error: &io::Error) -> Option<u16> {
     let other = error.get_ref().and_then(|error| error.downcast_ref());
-    other.is_some_and(|OtherVersion(version)| *version > VERSION)
+    other.map(|OtherVersion(version)| *version)
 }
 
-pub fn send(mut stream: impl Write, message: impl Serialize) -> io::Result<()> {
-    let mut frame = serde_json::to_vec(&(VERSION, message))?;
+/// Whether the other side has a later version than this program.
+pub fn newer(error: &io::Error) -> bool {
+    other_version(error).is_some_and(|version| version > VERSION)
+}
+
+pub fn send(stream: impl Write, message: impl Serialize) -> io::Result<()> {
+    send_from(stream, VERSION, message)
+}
+
+/// Send a frame for an older protocol when a v24 service cannot decode a current request.
+pub fn send_from(mut stream: impl Write, version: u16, message: impl Serialize) -> io::Result<()> {
+    let mut frame = serde_json::to_vec(&(version, message))?;
     frame.push(b'\n');
     if frame.len() > MAX_FRAME {
         return Err(oversize());
@@ -41,7 +53,12 @@ fn oversize() -> io::Error {
     io::Error::other("Service message exceeds the size limit.")
 }
 
-pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
+pub fn receive<T: DeserializeOwned>(stream: impl Read) -> io::Result<T> {
+    receive_from(stream, VERSION)
+}
+
+/// Read a frame of an exact protocol version.
+pub fn receive_from<T: DeserializeOwned>(mut stream: impl Read, version: u16) -> io::Result<T> {
     let mut bytes = Vec::new();
     let mut buf = [0; 8192];
     loop {
@@ -63,12 +80,12 @@ pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
         }
         bytes.extend_from_slice(&buf[..n]);
     }
-    decode(&bytes)
+    decode(&bytes, version)
 }
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+fn decode<T: DeserializeOwned>(bytes: &[u8], wanted: u16) -> io::Result<T> {
     let (version, _): (u16, IgnoredAny) = serde_json::from_slice(bytes)?;
-    if version != VERSION {
+    if version != wanted {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             OtherVersion(version),
@@ -113,7 +130,7 @@ pub(crate) fn addition(stream: impl Read, mut show: impl FnMut(usize)) -> io::Re
             }
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        match decode(&bytes)? {
+        match decode(&bytes, VERSION)? {
             Frame::Ok(snapshot) => return Ok(Ok(*snapshot)),
             Frame::Err(reason) => return Ok(Err(reason)),
             Frame::Listing(count) => {

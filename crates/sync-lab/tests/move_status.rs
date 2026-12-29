@@ -8,16 +8,23 @@ use sync_client::{Command, State, call};
 use sync_lab::installed::{Installed, OFF, STOPPED, done, off, wait};
 use sync_lab::{ACCOUNT, Library};
 
-fn stopped_after_move(acknowledged: bool) -> io::Result<()> {
+fn stopped_after_move(
+    acknowledged: bool,
+    small_drive: Option<tempfile::TempDir>,
+) -> io::Result<()> {
     let mut library = Library::new(227);
     let remote = library.folder(0, "Films");
     let file = library.file(remote, "before.mkv", 1024);
     let original = library.bytes(file)?;
-    let sync = Installed::new(
+    let mut sync = Installed::new(
         env!("CARGO_BIN_EXE_lab-cli"),
         env!("CARGO_BIN_EXE_lab-daemon"),
         library,
     )?;
+    let full = small_drive.is_some();
+    if let Some(home) = small_drive {
+        sync.home = home;
+    }
     let local = sync.lab.local("films")?;
     let before = local.join("before.mkv");
     let after = local.join("after.mkv");
@@ -64,10 +71,25 @@ fn stopped_after_move(acknowledged: bool) -> io::Result<()> {
             Ok(fs::read(&trace)? == b">." && current()?)
         })?;
     }
-    sync.kill()?;
+    let filler = sync.home.path().join("filler");
+    if full {
+        use std::io::Write;
+        let mut file = fs::File::create_new(&filler)?;
+        let error = file.write_all(&vec![1; 4 << 20]).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    } else {
+        sync.kill()?;
+    }
     let stop = sync.cli(&["stop"])?;
     assert_eq!(stop.code, Some(0), "{stop:?}");
+    if full {
+        sync.settles("Stop left the rename worker running", 0)?;
+        assert_eq!(sync.profile().join("owner.lock").metadata()?.len(), 33);
+    }
     let status = sync.cli(&["status"])?;
+    if full {
+        fs::remove_file(filler)?;
+    }
     assert_eq!(status.code, Some(3), "{status:?}");
     assert_eq!(sync.cli(&["problems"])?, status);
     for command in ["status", "problems"] {
@@ -159,10 +181,17 @@ fn stopped_after_move(acknowledged: bool) -> io::Result<()> {
 
 #[test]
 fn a_verified_move_leaves_no_warning_after_stop() -> io::Result<()> {
-    stopped_after_move(true)
+    stopped_after_move(true, None)
 }
 
 #[test]
 fn an_unanswered_move_stays_visible_after_stop_without_a_daemon() -> io::Result<()> {
-    stopped_after_move(false)
+    stopped_after_move(false, None)
+}
+
+#[test]
+#[ignore = "needs SYNC_LAB_SMALL_DRIVE, an empty drive of 4 MiB"]
+fn a_full_drive_stop_reports_an_unanswered_move_before_and_after_exit() -> io::Result<()> {
+    let drive = std::env::var_os("SYNC_LAB_SMALL_DRIVE").ok_or(io::ErrorKind::NotFound)?;
+    stopped_after_move(false, Some(tempfile::tempdir_in(drive)?))
 }

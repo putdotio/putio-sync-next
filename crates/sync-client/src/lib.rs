@@ -24,8 +24,11 @@ pub const MOVE_PENDING: &str =
 pub const MOVE_UNKNOWN: &str = "Sync could not check for unfinished file moves.";
 #[cfg(unix)]
 pub use unix::{
-    LOG, OWNED, PATIENCE, REFUSED, Responder, SOCKET, STOPPED, UNUSED, call, call_or_end,
-    call_with_progress, check_profile, process, received, request, respond,
+    Ending, LOG, LaunchGuard, LaunchGuardFile, LaunchPin, NO_PIDFD_OPEN, NO_PIDFD_SIGNAL,
+    OLD_KERNEL, OWNED, PATIENCE, Peer, REFUSED, Responder, SIGNAL_FAILURE, SIGNAL_GONE, SOCKET,
+    STOPPED, Told, UNUSED, call, call_or_end, call_with_progress, check_profile, clear_launch,
+    clear_launch_file, clear_stale_launch, clear_stale_launch_file, guard_launch, launch_file,
+    launch_pin, process, received, request, respond,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -451,11 +454,15 @@ mod unix {
     use super::{Command, Reply, Snapshot, wire};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::unistd::geteuid;
-    use std::fs;
-    use std::io::{self, Read};
+    use std::ffi::OsString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Read, Write};
     use std::os::fd::AsFd;
-    use std::os::unix::{fs::MetadataExt, net::UnixStream};
-    use std::path::Path;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use wire::send;
 
@@ -466,12 +473,56 @@ mod unix {
     pub const REFUSED: &str = "Sync could not start. ";
     /// How long a client waits for a sign of life. The lab sets a shorter time.
     pub static PATIENCE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    /// The lab makes Linux take the path of a kernel before 6.5.
+    pub static OLD_KERNEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// The lab makes Linux act as a kernel before 5.3, without `pidfd_open`.
+    pub static NO_PIDFD_OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// The lab makes Linux act as a kernel before 5.1, without `pidfd_send_signal`.
+    pub static NO_PIDFD_SIGNAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// The lab makes signaling fail without sending anything.
+    pub static SIGNAL_FAILURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// The lab reports a peer as already ended after it received the signal.
+    pub static SIGNAL_GONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     /// Exit code of `sync-daemon`: another process owns the profile now.
     pub const OWNED: i32 = 3;
     /// Exit code of `sync-daemon --is-stopped`: the user stopped Sync.
     pub const STOPPED: i32 = 4;
     /// Exit code of `sync-daemon`: no service ever ran with this profile.
     pub const UNUSED: i32 = 5;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Peer {
+        pub pid: i32,
+        #[cfg(target_os = "macos")]
+        pub token: [u32; 8],
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Ending {
+        None,
+        Cooperative,
+        Signaled,
+    }
+
+    pub struct Told {
+        pub reply: io::Result<Snapshot>,
+        pub ending: Ending,
+    }
+
+    #[cfg(target_os = "macos")]
+    mod audit {
+        use nix::libc;
+        use nix::sys::socket::audit_token_t;
+
+        #[link(name = "bsm")]
+        unsafe extern "C" {
+            pub fn audit_token_to_pid(token: audit_token_t) -> libc::pid_t;
+        }
+
+        unsafe extern "C" {
+            pub fn proc_signal_with_audittoken(token: *mut audit_token_t, signal: i32) -> i32;
+        }
+    }
 
     pub fn check_profile(profile: &Path) -> io::Result<()> {
         let meta = fs::symlink_metadata(profile)?;
@@ -492,6 +543,364 @@ mod unix {
         Err(io::Error::other(format!(
             "Sync cannot use the folder \"{path}\". {why}"
         )))
+    }
+
+    /// The profile folder and owner lock tied to a handover into the login service.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LaunchPin {
+        pub profile_dev: u64,
+        pub profile_ino: u64,
+        pub lock_dev: u64,
+        pub lock_ino: u64,
+    }
+
+    /// The exact guard file a manager launch read, so cleanup never reaches another launch.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LaunchGuardFile {
+        pub pin: LaunchPin,
+        dev: u64,
+        ino: u64,
+    }
+
+    /// The manager's launch guard, held for the lifetime of the handoff.
+    pub struct LaunchGuard {
+        path: PathBuf,
+        file: File,
+        inode: (u64, u64),
+        keep: bool,
+    }
+
+    const LAUNCH_MAGIC: &str = "putio-sync-launch 1\n";
+    const LAUNCH_LIMIT: u64 = 128;
+
+    fn launch_path(profile: &Path) -> io::Result<PathBuf> {
+        let name = profile
+            .file_name()
+            .ok_or_else(|| io::Error::other("Sync cannot locate the profile for launch."))?;
+        let mut guard = OsString::from(".");
+        guard.push(name);
+        guard.push(".launch");
+        Ok(profile.with_file_name(guard))
+    }
+
+    fn bad_launch() -> io::Error {
+        io::Error::other("Sync could not verify the launch guard.")
+    }
+
+    fn write_pin(pin: LaunchPin) -> String {
+        format!(
+            "{LAUNCH_MAGIC}{} {} {} {}\n",
+            pin.profile_dev, pin.profile_ino, pin.lock_dev, pin.lock_ino
+        )
+    }
+
+    fn read_pin(file: &mut File) -> io::Result<LaunchPin> {
+        let mut bytes = Vec::new();
+        (&mut *file)
+            .take(LAUNCH_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LAUNCH_LIMIT {
+            return Err(bad_launch());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| bad_launch())?;
+        let rest = text.strip_prefix(LAUNCH_MAGIC).ok_or_else(bad_launch)?;
+        let mut parts = rest.split_whitespace();
+        let mut number = || -> io::Result<u64> {
+            parts
+                .next()
+                .ok_or_else(bad_launch)?
+                .parse()
+                .map_err(|_| bad_launch())
+        };
+        let pin = LaunchPin {
+            profile_dev: number()?,
+            profile_ino: number()?,
+            lock_dev: number()?,
+            lock_ino: number()?,
+        };
+        if parts.next().is_some() {
+            return Err(bad_launch());
+        }
+        Ok(pin)
+    }
+
+    fn same_guard(path: &Path, meta: &fs::Metadata) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|named| {
+            named.is_file() && (named.dev(), named.ino()) == (meta.dev(), meta.ino())
+        })
+    }
+
+    fn open_guard(path: &Path, write: bool) -> io::Result<Option<File>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(write)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(file))
+    }
+
+    fn read_guard(path: &Path) -> io::Result<Option<LaunchGuardFile>> {
+        let Some(mut file) = open_guard(path, false)? else {
+            return Ok(None);
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        match read_pin(&mut file) {
+            Ok(pin) => Ok(Some(LaunchGuardFile {
+                pin,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Mark a launch as pinned to this profile until the guard is dropped.
+    pub fn guard_launch(profile: &Path, pin: LaunchPin) -> io::Result<LaunchGuard> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = launch_path(profile)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Sync cannot locate the profile for launch."))?;
+        for _ in 0..8 {
+            let temp = loop {
+                let name = format!(
+                    ".sync-launch.{}.{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                );
+                let temp = parent.join(name);
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                    .open(&temp)
+                {
+                    Ok(file) => break (temp, file),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            let (temp, mut file) = temp;
+            let cleanup = |file: &File| {
+                if let Ok(meta) = file.metadata()
+                    && same_guard(&temp, &meta)
+                {
+                    let _ = fs::remove_file(&temp);
+                }
+            };
+            if let Err(error) = file.lock() {
+                cleanup(&file);
+                return Err(error);
+            }
+            let meta = match file.metadata() {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => {
+                    cleanup(&file);
+                    return Err(bad_launch());
+                }
+                Err(error) => {
+                    cleanup(&file);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = file
+                .write_all(write_pin(pin).as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                cleanup(&file);
+                return Err(error);
+            }
+            match fs::hard_link(&temp, &path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&temp);
+                    return Ok(LaunchGuard {
+                        path,
+                        file,
+                        inode: (meta.dev(), meta.ino()),
+                        keep: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    cleanup(&file);
+                    drop(file);
+                    let meta = match fs::symlink_metadata(&path) {
+                        Ok(meta) => meta,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error),
+                    };
+                    if !meta.is_file() {
+                        return Err(bad_launch());
+                    }
+                    let mut existing = match OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                        .open(&path)
+                    {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let opened = existing.metadata()?;
+                    if !opened.is_file() {
+                        return Err(bad_launch());
+                    }
+                    match existing.try_lock() {
+                        Ok(()) => {
+                            let stale = read_pin(&mut existing).is_ok();
+                            if !stale {
+                                let _ = existing.unlock();
+                                return Err(bad_launch());
+                            }
+                            if same_guard(&path, &opened) {
+                                let _ = fs::remove_file(&path);
+                            }
+                            let _ = existing.unlock();
+                            continue;
+                        }
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            return Err(io::Error::other("Another launch is pending."));
+                        }
+                        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                    }
+                }
+                Err(error) => {
+                    cleanup(&file);
+                    return Err(error);
+                }
+            }
+        }
+        Err(bad_launch())
+    }
+
+    /// The exact guard file a launch must honor. Reading never removes or writes it.
+    pub fn launch_file(profile: &Path) -> io::Result<Option<LaunchGuardFile>> {
+        let path = launch_path(profile)?;
+        read_guard(&path)
+    }
+
+    /// The pin a launch requires. Reading never removes or writes the guard.
+    pub fn launch_pin(profile: &Path) -> io::Result<Option<LaunchPin>> {
+        Ok(launch_file(profile)?.map(|file| file.pin))
+    }
+
+    /// Remove this exact guard after a pin mismatch.
+    pub fn clear_launch_file(profile: &Path, guard: LaunchGuardFile) -> io::Result<()> {
+        let path = launch_path(profile)?;
+        let Some(mut file) = open_guard(&path, false)? else {
+            return Ok(());
+        };
+        let meta = file.metadata()?;
+        if (meta.dev(), meta.ino()) != (guard.dev, guard.ino)
+            || read_pin(&mut file).ok() != Some(guard.pin)
+        {
+            return Ok(());
+        }
+        if same_guard(&path, &meta) {
+            let _ = fs::remove_file(&path);
+        }
+        Ok(())
+    }
+
+    /// Remove a crashed client's exact guard after this launch owns the profile. An active guard stays.
+    pub fn clear_stale_launch_file(profile: &Path, guard: LaunchGuardFile) -> io::Result<()> {
+        let path = launch_path(profile)?;
+        let Some(mut file) = open_guard(&path, true)? else {
+            return Ok(());
+        };
+        let meta = file.metadata()?;
+        if (meta.dev(), meta.ino()) != (guard.dev, guard.ino) {
+            return Ok(());
+        }
+        match file.try_lock() {
+            Ok(()) => {
+                if read_pin(&mut file).ok() == Some(guard.pin) && same_guard(&path, &meta) {
+                    let _ = fs::remove_file(&path);
+                }
+                let _ = file.unlock();
+            }
+            Err(std::fs::TryLockError::WouldBlock) => (),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// Remove a guard with this pin, if it still names this exact pin.
+    pub fn clear_launch(profile: &Path, pin: LaunchPin) -> io::Result<()> {
+        let Some(guard) = launch_file(profile)? else {
+            return Ok(());
+        };
+        if guard.pin == pin {
+            clear_launch_file(profile, guard)?;
+        }
+        Ok(())
+    }
+
+    /// Remove a crashed guard with this pin, if it still names this exact pin.
+    pub fn clear_stale_launch(profile: &Path, pin: LaunchPin) -> io::Result<()> {
+        let Some(guard) = launch_file(profile)? else {
+            return Ok(());
+        };
+        if guard.pin == pin {
+            clear_stale_launch_file(profile, guard)?;
+        }
+        Ok(())
+    }
+
+    impl LaunchGuard {
+        /// Wait for the manager's daemon to consume or refuse this guard.
+        pub fn wait_for_daemon(mut self, wait: std::time::Duration) {
+            let deadline = std::time::Instant::now() + wait;
+            while fs::symlink_metadata(&self.path)
+                .is_ok_and(|meta| meta.is_file() && (meta.dev(), meta.ino()) == self.inode)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            self.keep = true;
+        }
+
+        /// Leave this guard for a manager retry or a late start.
+        pub fn keep(mut self) {
+            self.keep = true;
+        }
+    }
+
+    impl Drop for LaunchGuard {
+        fn drop(&mut self) {
+            if self.keep {
+                return;
+            }
+            if fs::symlink_metadata(&self.path)
+                .is_ok_and(|meta| meta.is_file() && (meta.dev(), meta.ino()) == self.inode)
+            {
+                let _ = fs::remove_file(&self.path);
+            }
+            let _ = self.file.unlock();
+        }
     }
 
     fn check_peer(stream: &UnixStream) -> io::Result<()> {
@@ -550,13 +959,22 @@ mod unix {
     }
 
     fn exchange_with(
+        stream: UnixStream,
+        command: Command,
+        show: impl FnMut(usize),
+    ) -> io::Result<Snapshot> {
+        exchange_version_with(stream, wire::VERSION, command, show)
+    }
+
+    fn exchange_version_with(
         mut stream: UnixStream,
+        version: u16,
         command: Command,
         show: impl FnMut(usize),
     ) -> io::Result<Snapshot> {
         let adding = matches!(command, Command::Add { .. });
         let ends = matches!(command, Command::End);
-        send(&mut stream, command).map_err(ended)?;
+        wire::send_from(&mut stream, version, command).map_err(ended)?;
         let idle = *PATIENCE.get_or_init(|| Duration::from_secs(60));
         let mut stream = TimedStream {
             stream: &stream,
@@ -566,7 +984,7 @@ mod unix {
         let reply = if adding {
             wire::addition(&mut stream, show)?
         } else {
-            wire::receive::<Reply>(&mut stream)?
+            wire::receive_from::<Reply>(&mut stream, version)?
         };
         // The system closes the connection when the process of the service ends.
         while ends && stream.read(&mut [0]).is_ok_and(|count| count > 0) {}
@@ -585,41 +1003,396 @@ mod unix {
         exchange_with(connect(profile)?, command, show)
     }
 
-    fn peer(stream: &UnixStream) -> io::Result<i32> {
-        use nix::sys::socket::{getsockopt, sockopt};
+    fn identify(stream: &UnixStream) -> io::Result<Peer> {
         #[cfg(target_os = "macos")]
-        let id = getsockopt(stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
+        {
+            use nix::sys::socket::{getsockopt, sockopt};
+            let token =
+                getsockopt(stream, sockopt::LocalPeerToken).map_err(|error| ended(error.into()))?;
+            let reported =
+                getsockopt(stream, sockopt::LocalPeerPid).map_err(|error| ended(error.into()))?;
+            // SAFETY: the kernel returned this audit token for the connected peer.
+            let pid = unsafe { audit::audit_token_to_pid(token) };
+            if pid <= 1 || pid != reported {
+                return Err(io::Error::other("Unexpected service identity."));
+            }
+            Ok(Peer {
+                pid,
+                token: token.val,
+            })
+        }
         #[cfg(target_os = "linux")]
-        let id = getsockopt(stream, sockopt::PeerCredentials)?.pid();
-        Ok(id)
+        {
+            use nix::sys::socket::{getsockopt, sockopt};
+            let credentials = getsockopt(stream, sockopt::PeerCredentials)
+                .map_err(|error| ended(error.into()))?;
+            Ok(Peer {
+                pid: credentials.pid(),
+            })
+        }
     }
 
     /// The process of the running service.
     pub fn process(profile: &Path) -> io::Result<i32> {
         let stream = connect(profile)?;
-        let id = peer(&stream)?;
+        let peer = identify(&stream)?;
         // The service logs a connection that asks nothing as a failure.
         let _ = exchange(stream, Command::Snapshot);
-        Ok(id)
+        Ok(peer.pid)
     }
 
-    /// Give `ends` the peer PID and result before sending SIGTERM if it accepts.
-    pub fn call_or_end(
+    #[cfg(target_os = "linux")]
+    fn missing_pidfd_signal() -> io::Error {
+        io::Error::other(
+            "This Linux kernel does not support pidfd_send_signal, which Sync needs to end a service safely. Linux 5.1 or newer is required. Update the kernel and try again.",
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signal_available() -> io::Result<()> {
+        if NO_PIDFD_SIGNAL.get().copied().unwrap_or(false) {
+            return Err(missing_pidfd_signal());
+        }
+        let result = unsafe {
+            nix::libc::syscall(
+                nix::libc::SYS_pidfd_send_signal,
+                -1,
+                0,
+                std::ptr::null::<nix::libc::siginfo_t>(),
+                0,
+            )
+        };
+        if result == -1 && io::Error::last_os_error().raw_os_error() == Some(nix::libc::ENOSYS) {
+            return Err(missing_pidfd_signal());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clone_io(error: &io::Error) -> io::Error {
+        match error.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(error.kind(), error.to_string()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_start(pid: i32) -> Option<u64> {
+        if pid <= 1 {
+            return None;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(')')?;
+        fields.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    // Pin the socket peer before waiting for a reply. Its PID may already
+    // belong to someone else by the time we send either signal.
+    #[cfg(target_os = "linux")]
+    fn linux_fd(stream: &UnixStream, id: i32) -> io::Result<OwnedFd> {
+        use nix::sys::socket::{getsockopt, sockopt};
+        let mut fd: Option<OwnedFd> = None;
+        if !OLD_KERNEL.get().copied().unwrap_or(false) {
+            match getsockopt(stream, sockopt::PeerPidfd) {
+                Ok(peer) => fd = Some(peer),
+                Err(
+                    nix::errno::Errno::ENOPROTOOPT
+                    | nix::errno::Errno::ENOSYS
+                    | nix::errno::Errno::EINVAL,
+                ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if fd.is_none() && !NO_PIDFD_OPEN.get().copied().unwrap_or(false) {
+            // Before Linux 6.5 there is no SO_PEERPIDFD. Open a pidfd for
+            // the connected peer before the exchange; the socket proves
+            // that this process answered or kept the connection open.
+            let raw = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, id, 0) };
+            if raw < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(nix::libc::ENOSYS) {
+                    return Err(if error.raw_os_error() == Some(nix::libc::ESRCH) {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "The service ended before Sync could hold it.",
+                        )
+                    } else {
+                        error
+                    });
+                }
+            } else {
+                // SAFETY: pidfd_open returned a new descriptor owned here.
+                fd = Some(unsafe { OwnedFd::from_raw_fd(raw as i32) });
+            }
+        }
+        match fd {
+            Some(fd) => Ok(fd),
+            None => {
+                // Linux 5.1 and 5.2 have pidfd_send_signal but not pidfd_open.
+                // Its documented PID file descriptor is an open /proc/pid
+                // directory, held across the exchange like a pidfd.
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
+                    .open(format!("/proc/{id}"))
+                    .map_err(|error| {
+                        if error.kind() == io::ErrorKind::NotFound {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "The service ended before Sync could hold it.",
+                            )
+                        } else {
+                            error
+                        }
+                    })?;
+                // SAFETY: into_raw_fd gives ownership to the OwnedFd.
+                Ok(unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) })
+            }
+        }
+    }
+
+    struct Pin {
+        peer: Peer,
+        #[cfg(target_os = "linux")]
+        fd: io::Result<OwnedFd>,
+        #[cfg(target_os = "linux")]
+        start: Option<u64>,
+    }
+
+    impl Pin {
+        fn new(stream: &UnixStream, peer: Peer) -> Self {
+            #[cfg(target_os = "linux")]
+            {
+                let fd = linux_fd(stream, peer.pid);
+                let start = process_start(peer.pid);
+                Self { peer, fd, start }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = stream;
+                Self { peer }
+            }
+        }
+
+        fn same_peer(&self, stream: &UnixStream) -> bool {
+            let Ok(other) = identify(stream) else {
+                return false;
+            };
+            if other.pid != self.peer.pid {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                other.token == self.peer.token
+            }
+            #[cfg(target_os = "linux")]
+            {
+                self.start.is_some() && process_start(other.pid) == self.start
+            }
+        }
+
+        fn ready(&self) -> io::Result<()> {
+            #[cfg(target_os = "linux")]
+            {
+                if let Err(error) = &self.fd {
+                    return Err(clone_io(error));
+                }
+                signal_available()?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = self;
+            }
+            Ok(())
+        }
+
+        fn deliver(&self, signal: i32) -> io::Result<()> {
+            #[cfg(target_os = "linux")]
+            {
+                let fd = match &self.fd {
+                    Ok(fd) => fd,
+                    Err(error) => return Err(clone_io(error)),
+                };
+                // SAFETY: fd stays open here; a null siginfo asks the
+                // kernel to supply the same information as kill(2).
+                let result = unsafe {
+                    nix::libc::syscall(
+                        nix::libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        signal,
+                        std::ptr::null::<nix::libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                if result == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut peer = nix::sys::socket::audit_token_t {
+                    val: self.peer.token,
+                };
+                // SAFETY: the token came from the kernel for the connected
+                // peer. The mutable copy is valid for the duration of the call.
+                let result = unsafe { audit::proc_signal_with_audittoken(&mut peer, signal) };
+                if result == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+        }
+
+        /// `Ok(true)` when the signal was delivered, `Ok(false)` when the peer
+        /// had already ended, and `Err` when the system refused the signal.
+        fn signal(&self, signal: i32) -> io::Result<bool> {
+            if SIGNAL_FAILURE.get().copied().unwrap_or(false) {
+                return Err(io::Error::other("The signal was refused."));
+            }
+            let result = self.deliver(signal);
+            if SIGNAL_GONE.get().copied().unwrap_or(false) {
+                return Ok(false);
+            }
+            match result {
+                Ok(()) => Ok(true),
+                Err(error) if error.raw_os_error() == Some(nix::libc::ESRCH) => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    /// End a responsive v24 service through its own protocol. Never send this
+    /// to a replacement peer: the reconnect must be the exact peer pinned before
+    /// the first exchange, and success requires a saved Stop and a closed socket.
+    fn cooperative_end(profile: &Path, pin: &Pin) -> io::Result<Snapshot> {
+        let mut stream = connect(profile)?;
+        if !pin.same_peer(&stream) {
+            return Err(io::Error::other(
+                "The service changed before Sync could end it.",
+            ));
+        }
+        wire::send_from(&mut stream, 24, Command::End).map_err(ended)?;
+        let idle = *PATIENCE.get_or_init(|| Duration::from_secs(60));
+        let mut stream = TimedStream {
+            stream: &stream,
+            deadline: Instant::now() + idle,
+            idle: Some(idle),
+        };
+        let reply = wire::receive_from::<Reply>(&mut stream, 24)?;
+        let snapshot = match reply {
+            Ok(snapshot) if snapshot.stopped => snapshot,
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "The earlier service did not save Stop. Transfers may continue.",
+                ));
+            }
+            Err(why) => {
+                return Err(io::Error::other(format!(
+                    "The earlier service did not save Stop: {why}"
+                )));
+            }
+        };
+        let mut byte = [0];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Err(io::Error::other(
+                        "The earlier service did not end after saving Stop. Transfers may continue.",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(snapshot)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn older_left_running(error: &io::Error) -> io::Error {
+        io::Error::other(format!(
+            "Sync could not stop the earlier service, so it left the service running. Transfers may continue. Find Sync in Activity Monitor and quit it, then run \"putio-sync stop\" again. {error}"
+        ))
+    }
+
+    /// Pin the peer and let `prepare` tie the profile to it before the exchange.
+    /// If preparation fails, close the connection without sending any command.
+    /// Give `ends` the peer PID and result, then try a cooperative v24 End. Before
+    /// signaling, `before` may verify the owner or start work that waits for it to
+    /// end. After signaling, `after` finishes that work; its third argument is
+    /// true when the peer was signaled or had already ended, and false when the
+    /// signal call failed.
+    pub fn call_or_end<P, B>(
         profile: &Path,
         command: Command,
         ends: impl FnOnce(i32, &io::Result<Snapshot>) -> bool,
-    ) -> io::Result<Snapshot> {
-        use nix::sys::signal::{Signal, kill};
+        prepare: impl FnOnce(Peer) -> io::Result<P>,
+        before: impl FnOnce(Peer, P) -> io::Result<B>,
+        after: impl FnOnce(Peer, B, bool) -> io::Result<()>,
+    ) -> io::Result<Told> {
         let stream = connect(profile)?;
-        let id = peer(&stream)?;
+        let peer = identify(&stream)?;
+        let pin = Pin::new(&stream, peer);
+        let prepared = prepare(peer)?;
         let result = exchange(stream, command);
-        if ends(id, &result) && id > 1 {
-            let id = nix::unistd::Pid::from_raw(id);
-            let _ = kill(id, Signal::SIGTERM);
-            // A suspended process takes the signal only when it goes on.
-            let _ = kill(id, Signal::SIGCONT);
+        if !ends(peer.pid, &result) || peer.pid <= 1 {
+            return Ok(Told {
+                reply: result,
+                ending: Ending::None,
+            });
         }
-        result
+        if result.as_ref().err().and_then(wire::other_version) == Some(24) {
+            match cooperative_end(profile, &pin) {
+                Ok(snapshot) => {
+                    return Ok(Told {
+                        reply: Ok(snapshot),
+                        ending: Ending::Cooperative,
+                    });
+                }
+                Err(error) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        return Err(older_left_running(&error));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = error;
+                    }
+                }
+            }
+        }
+        pin.ready().map_err(|error| {
+            io::Error::other(format!(
+                "Sync cannot safely signal the earlier service: {error}"
+            ))
+        })?;
+        let guard = before(peer, prepared)?;
+        let sent = pin.signal(nix::libc::SIGTERM).map_err(|error| {
+            io::Error::other(format!(
+                "Sync could not signal the earlier service: {error}"
+            ))
+        });
+        if matches!(sent, Ok(true)) {
+            // A suspended process takes the signal only when it goes on.
+            let _ = pin.signal(nix::libc::SIGCONT);
+        }
+        let finished = after(peer, guard, sent.is_ok());
+        sent?;
+        finished?;
+        Ok(Told {
+            reply: result,
+            ending: Ending::Signaled,
+        })
     }
 
     pub struct Responder(UnixStream);
@@ -685,6 +1458,35 @@ mod unix {
     mod tests {
         use super::*;
         use std::io::Write;
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_signal_to_an_ended_peer_is_not_a_failure() -> io::Result<()> {
+            let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
+            let pid = i32::try_from(child.id()).map_err(io::Error::other)?;
+            // SAFETY: pidfd_open only reads the pid and returns a new descriptor.
+            let raw = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, pid, 0) };
+            if raw < 0 {
+                let error = io::Error::last_os_error();
+                let _ = child.kill();
+                let _ = child.wait();
+                if error.raw_os_error() == Some(nix::libc::ENOSYS) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            // SAFETY: raw is the new descriptor returned by pidfd_open.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+            let _ = child.kill();
+            let _ = child.wait();
+            let pin = Pin {
+                peer: Peer { pid },
+                fd: Ok(fd),
+                start: None,
+            };
+            assert!(!pin.signal(nix::libc::SIGTERM)?);
+            Ok(())
+        }
 
         #[test]
         fn refuse_version_mismatch_before_dispatch() -> io::Result<()> {
@@ -764,6 +1566,133 @@ mod unix {
                     .to_string()
                     .contains("size limit")
             );
+            Ok(())
+        }
+
+        fn guard_dir() -> io::Result<PathBuf> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "putio-sync-guard-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(dir)
+        }
+
+        fn test_pin() -> LaunchPin {
+            LaunchPin {
+                profile_dev: 7,
+                profile_ino: 11,
+                lock_dev: 13,
+                lock_ino: 17,
+            }
+        }
+
+        #[test]
+        fn a_launch_guard_never_clobbers_or_removes_an_unrelated_file() -> io::Result<()> {
+            let dir = guard_dir()?;
+            let profile = dir.join("profile");
+            let path = launch_path(&profile)?;
+            let sentinel = b"another program's file\n";
+            fs::write(&path, sentinel)?;
+            let before = fs::symlink_metadata(&path)?;
+            let pin = test_pin();
+            assert_eq!(launch_pin(&profile)?, None);
+            assert_eq!(launch_file(&profile)?, None);
+            assert!(guard_launch(&profile, pin).is_err());
+            clear_launch(&profile, pin)?;
+            clear_stale_launch(&profile, pin)?;
+            assert_eq!(fs::read(&path)?, sentinel);
+            let after = fs::symlink_metadata(&path)?;
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            fs::remove_dir_all(dir)?;
+            Ok(())
+        }
+
+        #[test]
+        fn a_launch_guard_never_waits_on_or_removes_a_pipe() -> io::Result<()> {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::FileTypeExt;
+            let dir = guard_dir()?;
+            let profile = dir.join("profile");
+            let path = launch_path(&profile)?;
+            let name = CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| io::Error::other("pipe name"))?;
+            // SAFETY: name is a valid NUL-terminated path in an existing folder.
+            assert_eq!(unsafe { nix::libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let pin = test_pin();
+            let (done, result) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let read = (|| -> io::Result<()> {
+                    assert_eq!(launch_pin(&profile)?, None);
+                    assert_eq!(launch_file(&profile)?, None);
+                    assert!(guard_launch(&profile, pin).is_err());
+                    clear_launch(&profile, pin)?;
+                    clear_stale_launch(&profile, pin)?;
+                    Ok(())
+                })();
+                let _ = done.send(read);
+            });
+            let reply = result
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| io::Error::other("a launch check blocked on a pipe"))?;
+            worker.join().map_err(|_| io::Error::other("worker"))?;
+            reply?;
+            assert!(fs::symlink_metadata(&path)?.file_type().is_fifo());
+            fs::remove_dir_all(dir)?;
+            Ok(())
+        }
+
+        #[test]
+        fn concurrent_readers_never_consume_or_replace_a_held_guard() -> io::Result<()> {
+            let dir = guard_dir()?;
+            let profile = dir.join("profile");
+            let path = launch_path(&profile)?;
+            let pin = test_pin();
+            let guard = guard_launch(&profile, pin)?;
+            let before = fs::symlink_metadata(&path)?;
+            let expected = launch_file(&profile)?.ok_or_else(|| io::Error::other("guard"))?;
+            assert_eq!(expected.pin, pin);
+            let (done, result) = std::sync::mpsc::channel();
+            for _ in 0..8 {
+                let profile = profile.clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let read = (|| -> io::Result<()> {
+                        for _ in 0..4 {
+                            assert_eq!(launch_pin(&profile)?, Some(pin));
+                            assert_eq!(launch_file(&profile)?, Some(expected));
+                        }
+                        Ok(())
+                    })();
+                    let _ = done.send(read);
+                });
+            }
+            drop(done);
+            for _ in 0..8 {
+                result
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| io::Error::other("launch reader stuck"))??;
+            }
+            let competing = LaunchPin {
+                lock_ino: pin.lock_ino + 1,
+                ..pin
+            };
+            assert!(guard_launch(&profile, competing).is_err());
+            assert!(guard_launch(&profile, pin).is_err());
+            clear_stale_launch_file(&profile, expected)?;
+            assert!(fs::symlink_metadata(&path)?.is_file());
+            let after = fs::symlink_metadata(&path)?;
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            guard.keep();
+            let stale = launch_file(&profile)?.ok_or_else(|| io::Error::other("stale"))?;
+            assert_eq!(stale, expected);
+            clear_stale_launch_file(&profile, stale)?;
+            assert!(!path.try_exists()?);
+            fs::remove_dir_all(dir)?;
             Ok(())
         }
     }
