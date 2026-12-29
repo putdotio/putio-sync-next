@@ -409,11 +409,7 @@ impl Autostart {
                 ))
             }
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                message = Failure::Failed(format!(
-                    "{} {}",
-                    message.text(),
-                    self.remove_error(error).text()
-                ));
+                message = self.remove_error(error);
             }
             _ => (),
         }
