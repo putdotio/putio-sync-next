@@ -23,6 +23,10 @@ fn library(files: &[File]) -> io::Result<Catalog> {
 }
 
 fn library_in(show: u64, files: &[File]) -> io::Result<Catalog> {
+    library_for(7, show, files)
+}
+
+fn library_for(account: u64, show: u64, files: &[File]) -> io::Result<Catalog> {
     let folder = |id, name: &str| Entry {
         id: FileId::new(id),
         parent: FileId::ROOT,
@@ -38,7 +42,7 @@ fn library_in(show: u64, files: &[File]) -> io::Result<Catalog> {
         directory: false,
         version: Some(Version::of(bytes)),
     }));
-    Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])
+    Catalog::new(account, entries)?.with_complete_trees(&[FileId::ROOT])
 }
 
 /// Every file downloaded.
@@ -69,6 +73,20 @@ impl Pair {
 
     pub(in crate::profile::operation) fn restore(&mut self, id: u64) -> io::Result<()> {
         self.profile.restore(&self.catalog, "films", id)
+    }
+
+    fn restore_token(&mut self) -> io::Result<String> {
+        let plan = self.profile.plan_pages(&self.catalog, "films".into())?;
+        Ok(plan.token.clone())
+    }
+
+    fn refuse_file(&mut self, id: u64, token: &str) {
+        let error = self
+            .profile
+            .restore_file(&self.catalog, "films", id, token)
+            .expect_err("the selection expired");
+        assert!(error.to_string().starts_with("Restore expired."), "{error}");
+        assert!(!self.profile.journal.has_restores());
     }
 
     /// The IDs of the proposed changes and the files available to restore.
@@ -108,6 +126,84 @@ impl Pair {
         assert_eq!(reads(), before, "only the worker reads whole files");
         next
     }
+}
+
+#[test]
+fn a_file_selection_skips_the_folder_and_its_other_deleted_files() -> io::Result<()> {
+    let mut pair = synced()?;
+    pair.delete("Show")?;
+    let token = pair.restore_token()?;
+    pair.refuse_file(SHOW, &token);
+    pair.refuse_file(5, &token);
+    pair.profile.restore_file(&pair.catalog, "films", 2, &token)?;
+    assert!(pair.profile.planned(&token).is_none());
+    pair.arrives(2, b"one")?;
+    assert_eq!(pair.read("Show/01.mkv"), Some(b"one".to_vec()));
+    assert_eq!(pair.read("Show/02.mkv"), None);
+    assert_eq!(pair.listed()?, (vec![], vec![3]));
+    Ok(())
+}
+
+#[test]
+fn a_file_selection_expires_with_the_plan_account_or_pair() -> io::Result<()> {
+    let mut pair = synced()?;
+    pair.delete("Show")?;
+    let first = pair.restore_token()?;
+    let token = pair.restore_token()?;
+    pair.refuse_file(2, &first);
+    pair.catalog = library_for(8, SHOW, &FILES)?;
+    pair.refuse_file(2, &token);
+    pair.catalog = library(&FILES)?;
+    pair.configure("")?;
+    pair.configure(&pair.films())?;
+    pair.refuse_file(2, &token);
+    Ok(())
+}
+
+#[test]
+fn a_file_selection_cannot_follow_a_replacement_rename_or_new_version() -> io::Result<()> {
+    let mut pair = synced()?;
+    pair.delete("Show")?;
+    let token = pair.restore_token()?;
+    let replacements: [File; 4] = [
+        (102, SHOW, "01.mkv", b"one"),
+        (2, SHOW, "new.mkv", b"one"),
+        (2, SHOW, "01.mkv", b"new"),
+        (2, SHOW, "01.mkv", b"longer"),
+    ];
+    for replacement in replacements {
+        let mut files = FILES;
+        files[0] = replacement;
+        pair.catalog = library(&files)?;
+        pair.refuse_file(2, &token);
+    }
+    pair.catalog = library(&[replacements[0]])?;
+    pair.refuse_file(102, &token);
+    pair.catalog = library_in(2, &[(3, 2, "02.mkv", b"two")])?;
+    pair.refuse_file(2, &token);
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_update_needs_a_new_selection_after_local_deletion() -> io::Result<()> {
+    for deleted in [false, true] {
+        let mut pair = synced()?;
+        let mut files = FILES;
+        files[3].3 = b"newer";
+        pair.catalog = library(&files)?;
+        pair.cancel(5)?;
+        let mut token = pair.restore_token()?;
+        if deleted {
+            pair.delete("04.mkv")?;
+            pair.refuse_file(5, &token);
+            token = pair.restore_token()?;
+        }
+        pair.profile.restore_file(&pair.catalog, "films", 5, &token)?;
+        pair.survey()?;
+        pair.arrives(5, b"newer")?;
+        assert_eq!(pair.read("04.mkv"), Some(b"newer".to_vec()));
+    }
+    Ok(())
 }
 
 #[test]
