@@ -115,6 +115,7 @@ pub(crate) struct State {
     pub(crate) listeners: usize,
     pub(crate) opened: usize,
     codes: BTreeMap<String, bool>,
+    issued_codes: usize,
     requests: Vec<String>,
     pub(crate) unexpected: Vec<String>,
     void: Vec<Fault>,
@@ -201,6 +202,7 @@ impl Cloud {
             listeners: 0,
             opened: 0,
             codes: BTreeMap::new(),
+            issued_codes: 0,
             requests: Vec::new(),
             unexpected: Vec::new(),
             void: Vec::new(),
@@ -269,6 +271,22 @@ impl Cloud {
 
     pub fn token(&self) -> String {
         lock(&self.state).token.clone()
+    }
+
+    /// The newest device code still awaiting approval.
+    pub fn pending_code(&self) -> io::Result<String> {
+        let state = lock(&self.state);
+        let mut codes = state.codes.iter().rev();
+        codes
+            .find_map(|(code, approved)| (!*approved).then(|| code.clone()))
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// Make the next check of this device code return 404.
+    pub fn expire_code(&self, code: &str) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        state.codes.remove(code).ok_or(io::ErrorKind::NotFound)?;
+        Ok(())
     }
 
     /// Approve a device code as the account owner.
@@ -1093,7 +1111,9 @@ impl State {
     }
 
     fn code(&mut self) -> Value {
-        let mut index = self.codes.len();
+        // A claimed or expired code must not be issued to the next sign-in.
+        let mut index = self.issued_codes;
+        self.issued_codes += 1;
         let mut code = String::new();
         for _ in 0..6 {
             code.insert(0, char::from(b'A' + (index % 26) as u8));

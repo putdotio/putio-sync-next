@@ -1,12 +1,13 @@
 #![cfg(target_os = "linux")]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process};
+use std::process::{Child, Command as Process, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, io};
 use sync_client::{Command, State};
 use sync_lab::installed::wait;
-use sync_lab::{Lab, Library};
+use sync_lab::{ACCOUNT, Lab, Library};
 
 fn activity() -> PathBuf {
     assert!(env::var("XAUTHORITY").is_ok_and(|path| path.contains("/xvfb-run.")));
@@ -40,6 +41,29 @@ impl Window {
         if let Some(path) = destination {
             command.env("SYNC_ACTIVITY_DESTINATION", path);
         }
+        Self::launch(command, home)
+    }
+
+    fn sign_in(lab: &Lab) -> io::Result<Self> {
+        let home = tempfile::tempdir()?;
+        // Record only that a browser was requested, never its arguments.
+        let opener = home.path().join("xdg-open");
+        fs::write(&opener, "#!/bin/sh\n: > \"$HOME/browser-opened\"\n")?;
+        fs::set_permissions(&opener, fs::Permissions::from_mode(0o700))?;
+        fs::hard_link(&opener, home.path().join("gio"))?;
+        let mut command = isolated(&activity(), home.path());
+        command
+            .env("SYNC_ACTIVITY_PROFILE", lab.profile())
+            .env("PATH", home.path())
+            .env("BROWSER", opener)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let window = Self::launch(command, home)?;
+        window.title("Sign in")?;
+        Ok(window)
+    }
+
+    fn launch(mut command: Process, home: tempfile::TempDir) -> io::Result<Self> {
         let mut window = Self {
             child: command.spawn()?,
             home,
@@ -84,10 +108,18 @@ impl Window {
         self.xdotool(&args).map(drop)
     }
 
+    fn request_link(&self, lab: &Lab) -> io::Result<String> {
+        assert!(lab.cloud.pending_code().is_err(), "unsolicited device code");
+        self.keys(&["Tab", "Return"])?;
+        self.title("Link device")?;
+        lab.cloud.pending_code()
+    }
+
     fn quit(mut self) -> io::Result<()> {
         self.keys(&["ctrl+q"])?;
         wait("Quit Desktop", || Ok(self.child.try_wait()?.is_some()))?;
         assert!(self.child.wait()?.success());
+        assert!(!self.home.path().join("browser-opened").try_exists()?);
         Ok(())
     }
 }
@@ -97,6 +129,101 @@ impl Drop for Window {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn checked_link(lab: &Lab) -> bool {
+    lab.cloud
+        .take_requests()
+        .iter()
+        .any(|line| line.contains("/oauth2/oob/code/"))
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn escape_waits_for_an_outstanding_approval_before_reporting_the_account() -> io::Result<()> {
+    for approved in [false, true] {
+        let lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), Library::new(364))?;
+        let daemon = lab.daemon()?;
+        let window = Window::sign_in(&lab)?;
+        let code = window.request_link(&lab)?;
+        if approved {
+            lab.cloud.approve(&code)?;
+        }
+        // Delay just the response to Check, so Escape arrives after submission.
+        lab.cloud.set_link(sync_lab::Link {
+            delay: Duration::from_secs(2),
+            pace: Duration::ZERO,
+        });
+        wait("device check in progress", || Ok(checked_link(&lab)))?;
+        lab.cloud.set_link(sync_lab::Link {
+            delay: Duration::ZERO,
+            pace: Duration::ZERO,
+        });
+        window.keys(&["Escape", "Escape"])?;
+        window.title("Checking approval")?;
+        window.title(if approved {
+            "Choose folders"
+        } else {
+            "Sign in"
+        })?;
+        assert_eq!(
+            daemon.call(Command::Snapshot)?.account,
+            approved.then_some(ACCOUNT)
+        );
+        assert!(!checked_link(&lab));
+        window.quit()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn escape_stops_an_active_device_link_even_if_approved_later() -> io::Result<()> {
+    let lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), Library::new(364))?;
+    let daemon = lab.daemon()?;
+    let window = Window::sign_in(&lab)?;
+    let code = window.request_link(&lab)?;
+    wait("first device code check", || Ok(checked_link(&lab)))?;
+    window.keys(&["Escape"])?;
+    window.title("Sign in")?;
+    lab.cloud.approve(&code)?;
+    // The daemon allows another check two seconds after the last one.
+    let cancelled = Instant::now();
+    wait("past the next device code check", || {
+        assert_eq!(window.current_title()?, "put.io Sync · Sign in");
+        assert!(daemon.call(Command::Snapshot)?.account.is_none());
+        assert!(!checked_link(&lab), "continued checking after Escape");
+        Ok(cancelled.elapsed() >= Duration::from_secs(3))
+    })?;
+    window.quit()
+}
+
+#[test]
+#[ignore = "requires xvfb-run, xdotool and SYNC_LAB_ACTIVITY pointing to the Rune activity executable"]
+fn an_expired_link_can_be_replaced_and_approved() -> io::Result<()> {
+    let lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), Library::new(364))?;
+    let daemon = lab.daemon()?;
+    let window = Window::sign_in(&lab)?;
+    let expired = window.request_link(&lab)?;
+    lab.cloud.take_requests();
+    lab.cloud.expire_code(&expired)?;
+    window.title("Link expired")?;
+    assert!(checked_link(&lab), "never checked the expired code");
+    assert!(daemon.call(Command::Snapshot)?.account.is_none());
+    let fresh = window.request_link(&lab)?;
+    assert!(fresh != expired, "reissued the expired device code");
+    lab.cloud.approve(&fresh)?;
+    window.title("Choose folders")?;
+    wait("first folder listing after sign-in", || {
+        let snapshot = daemon.call(Command::Snapshot)?;
+        assert_eq!(snapshot.account, Some(ACCOUNT));
+        let Some(folders) = snapshot.folders else {
+            return Ok(false);
+        };
+        assert!(folders.pairs.is_empty());
+        Ok(true)
+    })?;
+    window.quit()
 }
 
 #[test]

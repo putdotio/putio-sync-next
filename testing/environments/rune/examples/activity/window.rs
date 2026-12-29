@@ -6,6 +6,8 @@ use sync_client::{Command, Mode, Pair, Snapshot, State, call};
 
 #[path = "onboarding.rs"]
 mod onboarding;
+#[path = "signin.rs"]
+mod signin;
 #[path = "view.rs"]
 mod view;
 use onboarding::Draft;
@@ -14,6 +16,7 @@ const SIZE: (f32, f32) = (564.0, 386.0);
 
 #[derive(PartialEq)]
 enum Activity {
+    SignedOut,
     Empty {
         account: u64,
         revision: u64,
@@ -34,7 +37,7 @@ fn activity(snapshot: Snapshot) -> Activity {
         return Activity::Stopped(snapshot.warning);
     }
     let Some(account) = snapshot.account else {
-        return Activity::Message("Not signed in");
+        return Activity::SignedOut;
     };
     let Some(folders) = snapshot.folders.filter(|f| f.account == account) else {
         return Activity::Message("Waiting for folder information");
@@ -70,6 +73,7 @@ struct Update {
 }
 
 struct Window {
+    sign_in: signin::SignIn,
     draft: Draft,
     filter: view::Filter,
     activity: Activity,
@@ -83,6 +87,7 @@ struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
+            sign_in: signin::SignIn::Welcome,
             draft: Draft::default(),
             filter: view::Filter::All,
             activity: Activity::Message("Connecting to Sync…"),
@@ -142,6 +147,9 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
     else {
         return false;
     };
+    if next == Activity::SignedOut && window.activity == next {
+        return window.link_update(reply, tx);
+    }
     if reply.is_none() && next == window.activity {
         return false;
     }
@@ -171,6 +179,9 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
             window.draft = Draft::default();
         }
     }
+    if window.activity == Activity::SignedOut {
+        window.sign_in = signin::SignIn::Welcome;
+    }
     if let Some(result) = reply {
         window.pending = false;
         if let Activity::Empty { account, revision } = next {
@@ -182,6 +193,7 @@ fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
         }
     }
     let title = match &next {
+        Activity::SignedOut => "Sign in",
         Activity::Folders { pairs, .. } if pairs.len() == 1 => status(&pairs[0]),
         Activity::Stopped(_) => "Stopped",
         Activity::Empty { .. } => window.draft.title(),
@@ -245,6 +257,10 @@ pub fn run() {
             }
             if matches!(window.activity, Activity::Empty { .. }) {
                 return window.setup_key(event, tx);
+            }
+            if window.activity == Activity::SignedOut && event.key == Key::Escape {
+                window.cancel_link(tx);
+                return true;
             }
             false
         }),
