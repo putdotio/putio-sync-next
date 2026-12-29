@@ -1,13 +1,15 @@
 use rune::{App, AppSpec, Key, Tx};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sync_client::{Command, Mode, Pair, Snapshot, State, call};
 
 #[path = "onboarding.rs"]
 mod onboarding;
 #[path = "signin.rs"]
 mod signin;
+#[path = "transfer.rs"]
+mod transfer;
 #[path = "view.rs"]
 mod view;
 use onboarding::Draft;
@@ -69,10 +71,14 @@ fn read(profile: &Path) -> Activity {
 
 struct Update {
     activity: Activity,
+    sampled: Instant,
     reply: Option<std::io::Result<Snapshot>>,
 }
 
 struct Window {
+    sampled: Option<Instant>,
+    rates: transfer::Rates,
+    reveal: Option<transfer::Reveal>,
     sign_in: signin::SignIn,
     draft: Draft,
     filter: view::Filter,
@@ -87,6 +93,9 @@ struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
+            sampled: None,
+            rates: transfer::Rates::default(),
+            reveal: None,
             sign_in: signin::SignIn::Welcome,
             draft: Draft::default(),
             filter: view::Filter::All,
@@ -123,6 +132,7 @@ fn setup(window: &mut Window, wake: rune::Waker) {
             if updates
                 .send(Update {
                     activity: read(&profile),
+                    sampled: Instant::now(),
                     reply,
                 })
                 .is_err()
@@ -140,35 +150,65 @@ fn setup(window: &mut Window, wake: rune::Waker) {
 }
 
 fn poll(window: &mut Window, _: f64, tx: &mut Tx) -> bool {
+    const RATE: rune::WakeKey = rune::WakeKey::new(1);
+    const REVEAL: rune::WakeKey = rune::WakeKey::new(2);
+    let now = Instant::now();
+    let mut changed = window.poll_reveal(now, |delay| tx.wake_after_key(REVEAL, delay));
+    if let Some(sampled) = window.sampled {
+        changed |= window
+            .rates
+            .expire(sampled, now, |delay| tx.wake_after_key(RATE, delay));
+    }
     let Some(Update {
         activity: next,
+        sampled,
         reply,
     }) = window.updates.as_ref().and_then(|r| r.try_recv().ok())
     else {
-        return false;
+        return changed;
     };
     if next == Activity::SignedOut && window.activity == next {
         return window.link_update(reply, tx);
     }
+    let interval = window
+        .sampled
+        .replace(sampled)
+        .map(|last| sampled.duration_since(last));
+    let mut rates = transfer::Rates::between(&window.activity, &next, interval);
+    rates.expire(sampled, now, |delay| tx.wake_after_key(RATE, delay));
+    let changed = changed || window.rates != rates;
+    window.rates = rates;
     if reply.is_none() && next == window.activity {
-        return false;
+        return changed;
     }
     window.index = match (&window.activity, &next) {
         (
-            Activity::Folders { account, pairs, .. },
+            Activity::Folders {
+                account,
+                pairs,
+                revision,
+                ..
+            },
             Activity::Folders {
                 account: new,
                 pairs: after,
+                revision: updated,
                 ..
             },
         ) if account == new => {
             let selected = &pairs[window.index];
-            after
-                .iter()
-                .position(|p| p.name == selected.name && p.remote == selected.remote)
-                .unwrap_or(0)
+            let index = after.iter().position(|p| {
+                p.name == selected.name && p.remote == selected.remote && p.local == selected.local
+            });
+            if index.is_none() || revision != updated {
+                window.reveal = None;
+            }
+            index.unwrap_or(0)
         }
-        _ => 0,
+        _ => {
+            window.reveal = None;
+            0
+        }
     };
     if let Activity::Empty { account, .. } = window.activity {
         if matches!(next, Activity::Empty { account: new, .. } if account == new) {
