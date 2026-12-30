@@ -441,6 +441,24 @@ impl Operation {
         self.download == Some(Download::Rescan)
     }
 
+    fn cancelling(&self) -> bool {
+        self.automatic() && matches!(self.outcome, Outcome::CleanupPending { .. })
+    }
+
+    fn check_cancel_stage(&self, scratch: &File, entry: &rustix::fs::Stat) -> io::Result<()> {
+        let Outcome::CleanupPending { identity, file } = self.outcome else {
+            return Err(stale());
+        };
+        let stamp = Stamp::of(entry).ok_or_else(stale)?;
+        if entry.st_ino != identity
+            || entry.st_dev != rustix::fs::fstat(scratch)?.st_dev
+            || file.is_some_and(|f| f.content.version.size != stamp.size)
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     /// Whether a dropped request still has to delete its staged file.
     pub(super) fn reclaimable(&self) -> bool {
         self.outcome == Outcome::Dropped && self.unpublished.is_some()
@@ -1344,27 +1362,46 @@ impl Profile {
                     self.journal.save(&op, &mut observe)?;
                     observe(Boundary::CleanupPending)?;
                 }
-                if let Some(scratch) = self.cancellation_scratch(&op)?
-                    && let Some(found) = self.seen.receipt(&scratch, &op.stage())?
-                {
-                    if found.identity != identity || file.is_some_and(|file| file != found) {
-                        return Err(stale());
-                    }
-                    let complete = file == Some(found);
-                    if op.staging.is_none() && (complete || !op.streamed) {
-                        if !complete {
-                            op.suffix(found, &read()?)?;
-                            if self.seen.receipt(&scratch, &op.stage())? != Some(found) {
-                                return Err(stale());
-                            }
-                        }
-                        unlinkat(&scratch, op.stage(), AtFlags::empty())?;
-                        scratch.sync_all()?;
-                        observe(Boundary::Cleaned)?;
-                    }
-                }
             }
             _ => (),
+        }
+        self.finish_cancel(op, read, observe, Seen::receipt)
+    }
+
+    fn finish_cancel(
+        &mut self,
+        mut op: Operation,
+        read: impl FnOnce() -> io::Result<Source>,
+        mut observe: impl FnMut(Boundary) -> io::Result<()>,
+        receipt: fn(&Seen, &File, &str) -> io::Result<Option<Receipt>>,
+    ) -> io::Result<Operation> {
+        if let Outcome::CleanupPending { identity, file } = op.outcome
+            && let Some(scratch) = self.cancellation_scratch(&op)?
+        {
+            let name = op.stage();
+            if file.is_none() && op.streamed {
+                // No receipt to compare. Keep the private prefix, even if it grew.
+                match statat(&scratch, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(rustix::io::Errno::NOENT) => (),
+                    Err(error) => return Err(error.into()),
+                    Ok(entry) => op.check_cancel_stage(&scratch, &entry)?,
+                }
+            } else if let Some(found) = receipt(&self.seen, &scratch, &name)? {
+                if found.identity != identity || file.is_some_and(|file| file != found) {
+                    return Err(stale());
+                }
+                if op.staging.is_none() {
+                    if file.is_none() {
+                        op.suffix(found, &read()?)?;
+                        if receipt(&self.seen, &scratch, &name)? != Some(found) {
+                            return Err(stale());
+                        }
+                    }
+                    unlinkat(&scratch, name, AtFlags::empty())?;
+                    scratch.sync_all()?;
+                    observe(Boundary::Cleaned)?;
+                }
+            }
         }
         op.outcome = Outcome::Cancelled;
         self.journal.finish(&op, None, &mut observe)?;

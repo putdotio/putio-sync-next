@@ -132,7 +132,7 @@ pub struct Survey {
     pub dropping: bool,
     /// The last removal by the user that this survey recorded. A later survey can find more.
     pub removed: Option<Operation>,
-    /// Interrupted updates that could not be undone yet.
+    /// Interrupted updates or cancellations that could not finish yet.
     pub stuck: Vec<(String, io::Error)>,
     /// Workers read the files of interrupted updates first. Survey again after each one.
     pub undoing: bool,
@@ -161,6 +161,8 @@ struct Undone {
 #[derive(Default)]
 struct Unfit {
     dropped: bool,
+    /// Only the private stage is left. Other files can proceed while it is checked.
+    cancelling: Vec<Operation>,
     running: BTreeMap<String, PathBuf>,
     left: BTreeMap<String, PathBuf>,
     // Unlike the batch limit, a pending change waits for a listing, not another survey.
@@ -513,7 +515,9 @@ impl Profile {
                             self.seen.learn(reading);
                         }
                     }
-                    failed = self.undo(op).err().or(failed);
+                    if !op.cancelling() {
+                        failed = self.undo(op).err().or(failed);
+                    }
                 }
             }
             survey = self.survey(account, pair, &source, &read, &mut observe)?;
@@ -650,32 +654,6 @@ impl Profile {
         self.schedule_reads(catalog, pair, scan, purpose)
     }
 
-    /// Finish what a user cancelled right before the service ended. Nothing else resumes
-    /// such a download, offers it again or lists it as cancelled.
-    fn finish_cancellations(
-        &mut self,
-        account: u64,
-        pair: &str,
-        read: &impl Fn() -> io::Result<Source>,
-        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        let pending: Vec<_> = self.journal.pending_requests().cloned().collect();
-        let mut finished = false;
-        for id in pending {
-            let op = self.journal.get(&id)?.ok_or_else(stale)?;
-            if op.directory.account == account
-                && op.directory.pair == pair
-                && op.automatic()
-                && matches!(op.outcome, Outcome::CleanupPending { .. })
-                && !self.running.contains(&id)
-            {
-                // A drive that is away keeps the request for the next survey.
-                finished |= self.cancel(account, &id, read, &mut *observe).is_ok();
-            }
-        }
-        Ok(finished)
-    }
-
     fn compare(
         &mut self,
         account: u64,
@@ -702,12 +680,6 @@ impl Profile {
                 ..Survey::default()
             }));
         }
-        if self.finish_cancellations(account, pair, &read, &mut observe)? {
-            return Ok(Some(Survey {
-                again: true,
-                ..Survey::default()
-            }));
-        }
         let Some(mut scan) = self.poll_with(
             catalog,
             pair,
@@ -725,7 +697,7 @@ impl Profile {
         // poll_with has checked the binding and generation, clearing any old
         // confirmation on invalidation. Never run the first poll's work twice.
         let original = background.as_deref_mut().and_then(|s| s.confirming.take());
-        let (mut scan, stuck, confirmation) = if let Some(original) = original {
+        let (mut scan, mut stuck, confirmation) = if let Some(original) = original {
             if original.scan.scope != scan.scope
                 || original.scan.baseline.directory != scan.baseline.directory
             {
@@ -792,7 +764,40 @@ impl Profile {
         let mut successors = renewed.successors;
         let moving = successors.iter().map(|next| next.from).collect();
         let new = successors.iter().map(|next| next.mapping.id).collect();
-        let unfit = self.drop_unfit(&key, &scan, catalog, &new, pending, &mut observe)?;
+        let mut unfit = self.drop_unfit(&key, &scan, catalog, &new, pending, &mut observe)?;
+        let mut cleanup = VecDeque::new();
+        let mut cancelling = BTreeSet::new();
+        for op in unfit.cancelling.drain(..) {
+            cancelling.insert(op.mapping.id);
+            if self.running.contains(&op.id) {
+                continue;
+            }
+            let id = op.id.clone();
+            match self.unread_files(&op) {
+                Ok(files) if !files.is_empty() => cleanup.push_back(Next::Resume(id)),
+                Err(error) => stuck.push((id, error)),
+                Ok(_) => match self.finish_cancel(op, &read, &mut observe, Seen::known) {
+                    Ok(_) => {
+                        // Yield after one durable change and compare with the cancelled record.
+                        return Ok(Some(Survey {
+                            again: true,
+                            stuck,
+                            ..Survey::default()
+                        }));
+                    }
+                    Err(error) => stuck.push((id, error)),
+                },
+            }
+        }
+        if !scheduled && !cleanup.is_empty() {
+            // A direct rescan reads these files itself before continuing.
+            return Ok(Some(Survey {
+                undoing: true,
+                next: cleanup,
+                stuck,
+                ..Survey::default()
+            }));
+        }
         self.running
             .leftovers
             .extend(self.journal.reclaimable(&key));
@@ -848,10 +853,17 @@ impl Profile {
             .filter_map(|item| item.remote)
             .collect();
         let mut offered = BTreeSet::new();
-        for item in &scan.items {
+        for item in &mut scan.items {
             let Some(id) = item.remote else {
                 continue;
             };
+            if cancelling.contains(&id) {
+                // A private read is neither a media transfer nor an unexplained absence.
+                if item.action == Action::Download {
+                    item.action = Action::Checking;
+                }
+                continue;
+            }
             if waiting.contains(&id)
                 || unfit.pending.contains(&id)
                 || moved.contains(&id)
@@ -925,6 +937,7 @@ impl Profile {
                 _ => (),
             }
         }
+        survey.next.append(&mut cleanup);
         let settled = !(survey.again
             || survey.checking
             || survey.dropping
@@ -945,7 +958,7 @@ impl Profile {
             Next::Resume(request) => request,
         };
         let op = self.operation(source.catalog.account(), request)?;
-        if op.claimed() {
+        if op.claimed() || op.cancelling() {
             return Ok(0);
         }
         Ok(op.content.size.saturating_sub(self.staged_bytes(&op)?))
@@ -1152,6 +1165,10 @@ impl Profile {
         let pending: Vec<_> = self.journal.pending_in(key).cloned().collect();
         for id in pending {
             let op = self.journal.get(&id)?.ok_or_else(stale)?;
+            if op.cancelling() {
+                unfit.cancelling.push(op);
+                continue;
+            }
             let renewed = renewed.contains(&op.mapping.id);
             let current = catalog.version(op.mapping.id) == Some(op.content) && !renewed;
             let folder = op.subfolder.as_ref();
@@ -1484,6 +1501,19 @@ impl Profile {
     /// The files that an undo compares and nobody has read since the start. A worker reads them.
     /// Check every readable file before reporting one that cannot be opened.
     pub(super) fn unread_files(&self, op: &Operation) -> io::Result<Vec<File>> {
+        if op.cancelling() {
+            // A streamed prefix has no receipt and stays private. Only read a
+            // complete stage or a synthetic prefix that cleanup must verify.
+            if (op.receipt().is_some() || !op.streamed)
+                && let Some(dir) = self.cancellation_scratch(op)?
+                && self.seen.unread(&dir, &op.stage())?
+            {
+                let stage = open_file(&dir, &op.stage())?;
+                op.check_cancel_stage(&dir, &rustix::fs::fstat(&stage)?)?;
+                return Ok(vec![stage]);
+            }
+            return Ok(Vec::new());
+        }
         let mut failed = None;
         let mut find = || -> io::Result<Vec<File>> {
             let settings = Self::saved_settings(&self.active, op.directory.account)?;

@@ -280,10 +280,13 @@ impl Profile {
         read: impl Fn() -> io::Result<Source>,
         mut observe: impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<Started> {
-        if op.resumable_download() && op.claimed() {
+        if op.cancelling() || (op.resumable_download() && op.claimed()) {
             self.running()?;
             let mut files = self.unread_files(&op)?.into_iter();
             let Some(stage) = files.next() else {
+                if op.cancelling() {
+                    return Ok(Started::Settled(op));
+                }
                 return self.undo_read(op).map(Started::Settled);
             };
             let lease = self.running.lease(&op.id, self.deadlines());
@@ -376,6 +379,13 @@ impl Profile {
         };
         if let Some(reading) = reading {
             self.seen.learn(reading);
+        }
+        if current.cancelling() {
+            // An unstable read needs backoff, not another immediate survey.
+            if reading.is_none() || !self.unread_files(&current)?.is_empty() {
+                return Err(stale());
+            }
+            return Ok(current);
         }
         let pending: BTreeSet<_> = self.journal.pending_requests().collect();
         self.running.replaced.retain(|id, _| pending.contains(id));

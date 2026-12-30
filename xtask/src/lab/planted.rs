@@ -656,11 +656,19 @@ const BUGS: &[Bug] = &[
         breaks: WAIT,
         name: "a cancellation interrupted by a crash never ends",
         file: REMOVALS,
-        from: "if self.finish_cancellations(account, pair, &read, &mut observe)? {",
-        to: "if false && self.finish_cancellations(account, pair, &read, &mut observe)? {",
+        from: "unfit.cancelling.push(op);",
+        to: "",
         catch: Catch::Core(
             "profile::operation::removals::tests::renewed::a_crash_while_cancelling_a_started_download_still_cancels_it",
         ),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "an interrupted cancellation blocks unrelated downloads",
+        file: REMOVALS,
+        from: "if !scheduled && !cleanup.is_empty() {",
+        to: "if !cleanup.is_empty() {",
+        catch: Catch::Test("downloads", "an_interrupted_cancellation_checks_only_its_stage_while_other_files_arrive"),
     },
     Bug {
         breaks: EDITED,

@@ -199,6 +199,114 @@ fn sent(cloud: &Cloud) -> Vec<String> {
 }
 
 #[test]
+fn an_interrupted_cancellation_checks_only_its_stage_while_other_files_arrive() -> io::Result<()> {
+    use sync_core::folders::{Catalog, Entry, FileId};
+    use sync_core::profile::{Boundary, Goal, Profile, Source};
+    use sync_lab::installed::wait;
+
+    let mut id = 0;
+    let case = Case::new(2, HOUR, |library, remote| {
+        id = library.file(remote, "film", 64_000);
+    })?;
+    let bytes = case.lab.cloud.library(|library| library.bytes(id))?;
+    let root = case.lab.profile();
+    let remote = FileId::new(case.remote);
+    let entries = [
+        Entry {
+            id: remote,
+            parent: FileId::ROOT,
+            name: "Films".into(),
+            directory: true,
+            version: None,
+        },
+        Entry {
+            id: FileId::new(id),
+            parent: remote,
+            name: "film".into(),
+            directory: false,
+            version: None,
+        },
+    ];
+    // Leave the exact journal and file that survive a kill after Cancel was saved.
+    let catalog = Catalog::new(ACCOUNT, entries)?.with_complete_trees(&[remote])?;
+    let source = Source::new(catalog, [(id, bytes.clone())].into())?;
+    let mut profile = Profile::open(&root)?;
+    let (revision, limit) = profile.current()?;
+    let config = format!(
+        "download_limit_kib = {limit}\n[folders.{ACCOUNT}.pairs.films]\nlocal = {:?}\nremote = {}\nmode = 'download'\n",
+        case.local, case.remote
+    );
+    let token = profile
+        .preview(&source.catalog, revision, config)?
+        .token
+        .clone();
+    profile.apply(&source.catalog, &token, |_| Ok(()))?;
+    let request = profile
+        .request_download(&source, "films", id, |_| Ok(()))?
+        .unwrap();
+    let read = || Ok(source.clone());
+    profile.advance(ACCOUNT, &request, Goal::Stage, profile.now(), read, |_| {
+        Ok(())
+    })?;
+    let crash = profile.cancel(ACCOUNT, &request, read, |at| match at {
+        Boundary::CleanupPending => Err(io::ErrorKind::Interrupted.into()),
+        _ => Ok(()),
+    });
+    assert_eq!(crash.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    drop(profile);
+
+    let stage = root.join(format!("{request}.stage"));
+    let meta = stage.metadata()?;
+    let gate = root.with_file_name("secrets.read");
+    fs::write(&gate, format!("{}:{}", meta.dev(), meta.ino()))?;
+    case.lab
+        .cloud
+        .library(|library| library.file(case.remote, "sibling", 1024));
+    let daemon = case.start()?;
+    wait("recovery reading the stage", || {
+        gate.with_extension("reading").try_exists()
+    })?;
+    wait("sibling during cancellation", || {
+        case.local.join("sibling").try_exists()
+    })?;
+    let status = || -> io::Result<_> {
+        let folders = daemon.call(Command::Snapshot)?.folders.unwrap();
+        assert!(
+            folders
+                .activity
+                .iter()
+                .all(|row| row.path != Path::new("film"))
+        );
+        Ok(folders.pairs[0].files)
+    };
+    assert_eq!(status()?.unwrap().checking, 1);
+    assert_eq!(fs::read(&stage)?, bytes);
+    fs::remove_file(gate)?;
+    wait("cancelled file available for Restore", || {
+        Ok(status()?.is_some_and(|f| f.deleted == 1 && f.here == 1))
+    })?;
+    assert!(!stage.try_exists()?);
+    assert!(!case.local.join("film").try_exists()?);
+    assert_eq!(sent(&case.lab.cloud).len(), 1);
+    daemon.kill()?;
+    let daemon = case.start()?;
+    let plan = daemon.settled_plan("films")?;
+    assert_eq!(
+        (plan.len(), plan[0].action, plan[0].remote),
+        (1, Action::Deleted, Some(id))
+    );
+    daemon.call(Command::RestoreDeleted {
+        account: ACCOUNT,
+        name: "films".into(),
+        remote: id,
+    })?;
+    case.synced()?;
+    assert_eq!(fs::read(case.local.join("film"))?, bytes);
+    assert_eq!(sent(&case.lab.cloud).len(), 1);
+    Ok(())
+}
+
+#[test]
 fn a_new_folder_pair_downloads_every_file_once_and_follows_put_io() -> io::Result<()> {
     let case = Case::new(4, EVERY, |library, remote| library.grow(remote, 20, 120))?;
     let daemon = case.pair()?;

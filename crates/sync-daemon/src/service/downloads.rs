@@ -20,7 +20,7 @@ use sync_client::{ActivityFile, ActivityState, Problem, Reason};
 use sync_core::folders::{
     self, Tally, closed_folder, destination_was_missing, is_waiting, local_excess, root_was_missing,
 };
-use sync_core::profile::{Boundary, Fetched, Goal, Next, Profile, Source, Started};
+use sync_core::profile::{Boundary, Fetched, Goal, Next, Outcome, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::task::{Id, JoinError, JoinSet};
@@ -1413,6 +1413,12 @@ impl Downloads {
         let begun = begin(profile, account, &name, &mut key, &source);
         pair.requested(&next, &key);
         let begun = match begun {
+            Ok(Some(Started::Settled(op)))
+                if matches!(op.outcome, Outcome::CleanupPending { .. }) =>
+            {
+                resurvey_after_cancel(pair);
+                return true;
+            }
             Ok(Some(Started::Settled(op))) => {
                 let stale = || pair.affected(op.mapping.id, self.hints.as_ref());
                 match publish(profile, account, &op.id, &source, stale, |_| Ok(())) {
@@ -1435,6 +1441,8 @@ impl Downloads {
                 let (cancel, cancelled) = watch::channel(false);
                 let (route, limits) = (route.clone(), profile.deadlines());
                 let paces = [self.pace.clone(), pair.pace.clone()];
+                let cancelling =
+                    matches!(fetch.operation().outcome, Outcome::CleanupPending { .. });
                 let request = fetch.operation().id.clone();
                 let file = fetch.operation().mapping.id;
                 let total = fetch.operation().version().size;
@@ -1480,6 +1488,7 @@ impl Downloads {
                     Worker {
                         cancel_token: getrandom::u64()
                             .ok()
+                            .filter(|_| !cancelling)
                             .map(|nonce| format!("running:{nonce}")),
                         cancelling: None,
                         received,
@@ -1587,6 +1596,12 @@ impl Downloads {
             return self.drop_orphans(profile, account);
         }
         let result = match (&finished, &pair.source) {
+            (Ok(op), _) if matches!(op.outcome, Outcome::CleanupPending { .. }) => {
+                // A recovery worker only checked the private file. The next
+                // survey rechecks it by name before finishing cancellation.
+                resurvey_after_cancel(pair);
+                return Ok(());
+            }
             (Ok(_), Some(source)) => {
                 let stale =
                     || !pair.current_plan() || pair.affected(worker.file, self.hints.as_ref());
