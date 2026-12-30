@@ -484,6 +484,7 @@ fn parse(text: &str) -> io::Result<(u32, Range<usize>, Accounts)> {
 
 pub struct Profile {
     moving: Option<operation::moves::Worker>,
+    move_plan: Option<Box<operation::moves::MovePlan>>,
     move_epoch: std::sync::atomic::AtomicU64,
     reads: reads::Reads,
     root: PathBuf,
@@ -671,6 +672,7 @@ impl Profile {
         let held = journal.runtime()?.1;
         let mut profile = Self {
             moving: None,
+            move_plan: None,
             move_epoch: Default::default(),
             reads: reads::Reads::new(root.to_owned(), journal.digests(), held),
             root: root.to_owned(),

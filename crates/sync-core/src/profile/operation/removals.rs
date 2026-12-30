@@ -676,6 +676,12 @@ impl Profile {
                 ..Survey::default()
             }));
         }
+        if scheduled && self.continue_moves(pair, &listing, &read, &mut observe)? {
+            return Ok(Some(Survey {
+                again: true,
+                ..Survey::default()
+            }));
+        }
         let Some(mut scan) = self.poll_with(
             catalog,
             pair,
@@ -686,6 +692,8 @@ impl Profile {
         else {
             return Ok(None);
         };
+        #[cfg(test)]
+        observe(Boundary::Compared)?;
         if scan.mode != Mode::Download {
             return Err(io::Error::other("Choose a download-only folder pair."));
         }

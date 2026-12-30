@@ -31,7 +31,7 @@ pub(crate) use local::{
 pub use local::{
     RECONNECT, access, before_read, closed_folder, destination_was_missing, root_was_missing,
 };
-pub(crate) use moves::{Installed, Move};
+pub(crate) use moves::{Installed, Move, Moves};
 pub use moves::{Kept, Reason, Taken, Twin};
 pub(crate) use plan::{
     Cancellation, OriginalSurvey, PairHistory, Poll, Request, Subfolder, Successor,

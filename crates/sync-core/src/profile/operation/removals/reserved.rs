@@ -21,16 +21,25 @@ fn run(pair: &mut Pair, observe: impl FnMut(Boundary) -> io::Result<()>) -> io::
 fn run_pending(
     pair: &mut Pair,
     pending: impl Fn(u64) -> bool,
-    mut observe: impl FnMut(Boundary) -> io::Result<()>,
+    observe: impl FnMut(Boundary) -> io::Result<()>,
 ) -> io::Result<()> {
     let source = pair.source()?;
+    run_source(pair, &source, pending, observe)
+}
+
+fn run_source(
+    pair: &mut Pair,
+    source: &super::Source,
+    pending: impl Fn(u64) -> bool,
+    mut observe: impl FnMut(Boundary) -> io::Result<()>,
+) -> io::Result<()> {
     let mut scan = SurveyScan::default();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "scheduled move did not run");
         scan.bind(&source.catalog, "films");
         let listing = Listing {
-            source: &source,
+            source,
             pending: &pending,
         };
         let result = pair.profile.survey_with(
@@ -63,6 +72,95 @@ fn run_pending(
         }
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn scheduled_moves_share_comparisons_even_with_unrelated_files() -> io::Result<()> {
+    let names: Vec<_> = (0..48).map(|i| format!("file-{i}")).collect();
+    let files: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (i as u64 + 2, name.as_str(), name.as_bytes()))
+        .collect();
+    let mut pair = Pair::new(&files)?;
+    for &(id, _, bytes) in &files {
+        let request = pair.request(id)?;
+        pair.complete(&request, bytes)?;
+    }
+    let targets: Vec<_> = (0..16).map(|i| format!("new-{i}")).collect();
+    let mut renamed = files.clone();
+    for (entry, name) in renamed.iter_mut().zip(&targets) {
+        entry.1 = name;
+    }
+    pair.catalog = listing(&renamed)?;
+    let source = pair.source()?;
+    let (mut comparisons, mut submitted, mut replies) = (0, 0, 0);
+    for expected in 1..=targets.len() {
+        run_source(
+            &mut pair,
+            &source,
+            |_| false,
+            |at| {
+                if at == Boundary::Compared {
+                    comparisons += 1;
+                }
+                if at == Boundary::Moving {
+                    assert_eq!(submitted, replies);
+                    submitted += 1;
+                }
+                if at == Boundary::Moved {
+                    replies += 1;
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(replies, expected);
+    }
+    for (i, target) in targets.iter().enumerate() {
+        assert_eq!(fs::read(pair.local.join(target))?, names[i].as_bytes());
+    }
+    assert!(
+        comparisons <= 3,
+        "{comparisons} comparisons for {replies} moves"
+    );
+    Ok(())
+}
+
+#[test]
+fn stop_and_relisting_each_require_a_new_comparison_between_moves() -> io::Result<()> {
+    for stop in [true, false] {
+        let mut pair = Pair::new(&[(2, "a", b"a"), (3, "b", b"b")])?;
+        for (id, bytes) in [(2, b"a"), (3, b"b")] {
+            let request = pair.request(id)?;
+            pair.complete(&request, bytes)?;
+        }
+        pair.catalog = listing(&[(2, "c", b"a"), (3, "d", b"b")])?;
+        let mut source = pair.source()?;
+        run_source(&mut pair, &source, |_| false, |_| Ok(()))?;
+        assert!(pair.profile.move_plan.is_some());
+        if stop {
+            pair.profile.stop(true)?;
+            pair.profile.stop(false)?;
+        } else {
+            pair.catalog = listing(&[(2, "e", b"a"), (3, "f", b"b")])?;
+            source = pair.source()?;
+        }
+        let mut compared = false;
+        run_source(
+            &mut pair,
+            &source,
+            |_| false,
+            |at| {
+                compared |= at == Boundary::Compared;
+                if at == Boundary::Moving {
+                    assert!(compared);
+                }
+                Ok(())
+            },
+        )?;
+        assert!(compared);
+    }
+    Ok(())
 }
 
 fn nested() -> io::Result<Pair> {

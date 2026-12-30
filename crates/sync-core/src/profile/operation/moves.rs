@@ -5,7 +5,8 @@ use super::removals::Listing;
 use super::{Boundary, Profile, Source, stale, unattended};
 use crate::filenames::Directory;
 use crate::folders::{
-    Mode, Move, Poll, Reason, Stamp, Subfolder, Successor, descendant, directory_key,
+    Catalog, Mode, Move, Moves, Poll, Reason, Stamp, Subfolder, Successor, descendant,
+    directory_key,
 };
 #[cfg(feature = "lab")]
 use crate::profile::MoveEvent;
@@ -22,6 +23,26 @@ use std::task::{Context, Poll as Ready, Waker};
 
 /// How many files one survey moves at most, so that commands and downloads get their turn.
 pub(super) const MOVES: usize = 16;
+
+/// Candidates only. The next file needs a fresh reservation and all the usual
+/// checks, and cannot proceed until verification commits this attempt.
+pub(in crate::profile) struct MovePlan {
+    root: Directory,
+    identity: Vec<u8>,
+    listing: std::sync::Weak<Catalog>,
+    revision: u64,
+    epoch: u64,
+    cursor: u64,
+    waiting: Option<String>,
+    ready: Vec<Move>,
+}
+
+struct Batch<'a> {
+    root: &'a Directory,
+    identity: &'a [u8],
+    scope: &'a [u8],
+    moves: &'a mut Moves,
+}
 
 #[cfg(feature = "lab")]
 static MOVE: std::sync::OnceLock<fn(u64, MoveEvent)> = std::sync::OnceLock::new();
@@ -344,7 +365,19 @@ impl Profile {
                     return Ok(());
                 }
                 self.running()?;
-                self.journal.finish_move(&digest, &worker.attempt, observe)
+                let plan = self.move_plan.take();
+                let cursor = self.runtime()?.0;
+                self.journal
+                    .finish_move(&digest, &worker.attempt, observe)?;
+                if let Some(mut plan) = plan
+                    && plan.waiting.as_ref() == Some(&worker.attempt)
+                    && plan.cursor == cursor
+                {
+                    plan.waiting = None;
+                    plan.cursor = self.runtime()?.0;
+                    self.move_plan = Some(plan);
+                }
+                Ok(())
             }
             _ => Err(stale()),
         });
@@ -512,6 +545,59 @@ impl Profile {
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
         scheduled: bool,
     ) -> io::Result<BTreeSet<u64>> {
+        let batch = Batch {
+            root: &scan.baseline.directory,
+            identity: &scan.identity,
+            scope: &scan.scope,
+            moves: &mut scan.moves,
+        };
+        self.move_batch(key, batch, listing, read, observe, scheduled)
+    }
+
+    pub(super) fn continue_moves(
+        &mut self,
+        pair: &str,
+        listing: &Listing<'_>,
+        read: &impl Fn() -> io::Result<Source>,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if self.moving.is_some() || !self.move_plan.as_ref().is_some_and(|p| p.root.pair == pair) {
+            return Ok(false);
+        }
+        let plan = self.move_plan.take().unwrap();
+        let catalog = &listing.source.catalog;
+        if plan.waiting.is_some()
+            || plan.listing.as_ptr() != Arc::as_ptr(catalog)
+            || plan.revision != self.revision
+            || plan.epoch != self.move_epoch.load(Ordering::Relaxed)
+            || plan.cursor != self.runtime()?.0
+        {
+            return Ok(false);
+        }
+        self.journal.check_pair(catalog.account(), pair)?;
+        self.available_settings(catalog, pair)?;
+        let key = crate::profile::journal::scope(&plan.root, &plan.identity)?;
+        let mut moves = Moves::default();
+        moves.ready = plan.ready;
+        let batch = Batch {
+            root: &plan.root,
+            identity: &plan.identity,
+            scope: &plan.identity,
+            moves: &mut moves,
+        };
+        self.move_batch(&key, batch, listing, read, observe, true)?;
+        Ok(self.unresolved_move(catalog.account(), pair))
+    }
+
+    fn move_batch(
+        &mut self,
+        key: &[u8],
+        scan: Batch<'_>,
+        listing: &Listing<'_>,
+        read: &impl Fn() -> io::Result<Source>,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+        scheduled: bool,
+    ) -> io::Result<BTreeSet<u64>> {
         let source = listing.source;
         let pending = listing.pending;
         let current = |next: &Move| !pending(next.id) && !next.over.is_some_and(pending);
@@ -525,7 +611,7 @@ impl Profile {
         if ready.is_empty() || !self.journal.can_resume(key) {
             return Ok(BTreeSet::new());
         }
-        let root = &scan.baseline.directory;
+        let root = scan.root;
         if read()?.catalog != source.catalog {
             return Err(stale());
         }
@@ -589,11 +675,11 @@ impl Profile {
                 }
                 let (_, at) = &folders[&next.folder];
                 let (identity, subfolder) = if next.folder.as_os_str().is_empty() {
-                    (scan.identity.clone(), None)
+                    (scan.identity.to_vec(), None)
                 } else {
                     let subfolder = Subfolder {
                         root: root.parent,
-                        root_identity: scan.identity.clone(),
+                        root_identity: scan.identity.to_vec(),
                         path: next.folder.clone(),
                     };
                     (subfolder.key_of(at.clone())?, Some(subfolder))
@@ -658,6 +744,26 @@ impl Profile {
                         if self.moving.is_none()
                             && self.scheduled_move(key, file, next, (&from, to), fresh, observe)?
                         {
+                            // Bound the time before another full comparison. A move
+                            // displacing another record needs a fresh view of names.
+                            if let Some(worker) = &self.moving
+                                && file.over.is_none()
+                                && ready.peek().is_some_and(|next| next.over.is_none())
+                            {
+                                self.move_plan = Some(Box::new(MovePlan {
+                                    root: root.clone(),
+                                    identity: scan.identity.to_vec(),
+                                    listing: Arc::downgrade(&source.catalog),
+                                    revision: worker.revision,
+                                    epoch: worker.epoch,
+                                    cursor: self.runtime()?.0,
+                                    waiting: Some(worker.attempt.clone()),
+                                    ready: ready
+                                        .take(MOVES - 1)
+                                        .take_while(|next| next.over.is_none())
+                                        .collect(),
+                                }));
+                            }
                             return Ok(BTreeSet::from([file.id]));
                         }
                         keep(
@@ -688,7 +794,7 @@ impl Profile {
                 match attempt() {
                     Ok(Some(stamp)) => {
                         digests.push(Digest {
-                            scope: scan.scope.clone(),
+                            scope: scan.scope.to_vec(),
                             inode: file.file.identity,
                             stamp,
                             content: file.file.content,
