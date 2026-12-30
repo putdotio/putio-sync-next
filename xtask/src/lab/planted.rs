@@ -671,6 +671,24 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("downloads", "an_interrupted_cancellation_checks_only_its_stage_while_other_files_arrive"),
     },
     Bug {
+        breaks: WAIT,
+        name: "an interrupted cancellation lets the same file download under a new ID",
+        file: REMOVALS,
+        from: " || op.holds_cancelled_name(id, catalog)",
+        to: "",
+        catch: Catch::Core(
+            "profile::operation::removals::tests::renewed::an_interrupted_cancellation_holds_its_successor_until_the_stage_is_checked",
+        ),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a cancellation check counts as a running download during a move",
+        file: DOWNLOADS,
+        from: "transfer: (!cancelling).then(",
+        to: "transfer: (!cancelling || missing == 0).then(",
+        catch: Catch::Test("downloads", "an_interrupted_cancellation_checks_only_its_stage_while_other_files_arrive"),
+    },
+    Bug {
         breaks: EDITED,
         name: "Sync looks at the settings only between two downloads",
         file: SERVICE,

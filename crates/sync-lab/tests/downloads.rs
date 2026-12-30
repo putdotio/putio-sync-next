@@ -259,7 +259,10 @@ fn an_interrupted_cancellation_checks_only_its_stage_while_other_files_arrive() 
     let meta = stage.metadata()?;
     let gate = root.with_file_name("secrets.read");
     fs::write(&gate, format!("{}:{}", meta.dev(), meta.ino()))?;
-    case.lab
+    let moving = gate.with_extension("move");
+    fs::write(&moving, "unarmed")?;
+    let sibling = case
+        .lab
         .cloud
         .library(|library| library.file(case.remote, "sibling", 1024));
     let daemon = case.start()?;
@@ -281,6 +284,21 @@ fn an_interrupted_cancellation_checks_only_its_stage_while_other_files_arrive() 
     };
     assert_eq!(status()?.unwrap().checking, 1);
     assert_eq!(fs::read(&stage)?, bytes);
+    // A pending move temporarily clears the tally. Even then a private read
+    // must never contribute to running downloads or their byte counts.
+    let inode = case.local.join("sibling").metadata()?.ino();
+    fs::write(&moving, inode.to_string())?;
+    case.lab
+        .cloud
+        .library(|library| library.rename(sibling, "moved"))?;
+    case.check(&daemon)?;
+    wait("sibling rename", || {
+        moving.with_extension("submitted").try_exists()
+    })?;
+    let during = daemon.call(Command::Snapshot)?.folders.unwrap();
+    assert_eq!(during.pairs[0].downloads, None);
+    fs::write(moving.with_extension("release"), [])?;
+    wait("sibling moved", || case.local.join("moved").try_exists())?;
     fs::remove_file(gate)?;
     wait("cancelled file available for Restore", || {
         Ok(status()?.is_some_and(|f| f.deleted == 1 && f.here == 1))

@@ -188,6 +188,39 @@ fn a_crash_while_cancelling_a_started_download_still_cancels_it() -> io::Result<
 }
 
 #[test]
+fn an_interrupted_cancellation_holds_its_successor_until_the_stage_is_checked() -> io::Result<()> {
+    for folders in [[90, 91], [92, 93]] {
+        for bytes in [OLD.2, NEW.2] {
+            let mut pair = Pair::new(&[])?;
+            pair.catalog = folder([90, 91], &[OLD])?;
+            let request = pair.request(2)?;
+            let fetched = pair.fetch_apart(&request, OLD.2)?;
+            pair.profile
+                .finish_fetch(fetched, SystemTime::now(), |_| Ok(()))?;
+            let mut pair = interrupt_cancel(pair, &request)?;
+            let successor = (3, "a", bytes);
+            pair.catalog = folder(folders, &[successor])?;
+            // The worker holds the lease but has not returned the stage reading yet.
+            let reading = pair.fetch_apart(&request, b"unused")?;
+            let survey = pair.survey_once()?;
+            assert!(survey.next.is_empty(), "{folders:?}: {survey:?}");
+            assert_eq!(survey.tally.unwrap().checking, 1);
+            pair.profile
+                .finish_fetch(reading, SystemTime::now(), |_| Ok(()))?;
+            assert!(pair.survey_once()?.again);
+            if bytes == OLD.2 {
+                assert!(pair.survey()?.is_empty());
+                assert!(!pair.local.join("Shows/Old/a").try_exists()?);
+                pair.restore(3)?;
+            }
+            assert_eq!(pair.catch_up(&[successor])?, [3]);
+            assert_eq!(pair.found("Shows/Old")?, holds("a", bytes));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_cancel_keeps_unverified_bytes_and_checks_complete_stages_off_thread()
 -> io::Result<()> {
     use super::stages::State::{Allocated, Staged, Verified};

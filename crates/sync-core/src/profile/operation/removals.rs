@@ -764,19 +764,17 @@ impl Profile {
         let mut successors = renewed.successors;
         let moving = successors.iter().map(|next| next.from).collect();
         let new = successors.iter().map(|next| next.mapping.id).collect();
-        let mut unfit = self.drop_unfit(&key, &scan, catalog, &new, pending, &mut observe)?;
+        let unfit = self.drop_unfit(&key, &scan, catalog, &new, pending, &mut observe)?;
         let mut cleanup = VecDeque::new();
-        let mut cancelling = BTreeSet::new();
-        for op in unfit.cancelling.drain(..) {
-            cancelling.insert(op.mapping.id);
+        for op in &unfit.cancelling {
             if self.running.contains(&op.id) {
                 continue;
             }
             let id = op.id.clone();
-            match self.unread_files(&op) {
+            match self.unread_files(op) {
                 Ok(files) if !files.is_empty() => cleanup.push_back(Next::Resume(id)),
                 Err(error) => stuck.push((id, error)),
-                Ok(_) => match self.finish_cancel(op, &read, &mut observe, Seen::known) {
+                Ok(_) => match self.finish_cancel(op.clone(), &read, &mut observe, Seen::known) {
                     Ok(_) => {
                         // Yield after one durable change and compare with the cancelled record.
                         return Ok(Some(Survey {
@@ -857,8 +855,13 @@ impl Profile {
             let Some(id) = item.remote else {
                 continue;
             };
-            if cancelling.contains(&id) {
-                // A private read is neither a media transfer nor an unexplained absence.
+            if unfit
+                .cancelling
+                .iter()
+                .any(|op| op.mapping.id == id || op.holds_cancelled_name(id, catalog))
+            {
+                // A replacement ID waits until the saved cancellation can
+                // distinguish the same bytes from a new version.
                 if item.action == Action::Download {
                     item.action = Action::Checking;
                 }
