@@ -241,6 +241,12 @@ fn wait_move(inode: u64, event: sync_core::profile::MoveEvent) {
         return;
     }
     let marker = match event {
+        MoveEvent::WaitingForReply => {
+            if gate.with_extension("hold-reply").exists() {
+                fs::write(gate.with_extension("draining"), []).unwrap();
+            }
+            return;
+        }
         MoveEvent::Verifying => {
             if gate.with_extension("verify").exists() {
                 fs::write(gate.with_extension("verifying"), []).unwrap();

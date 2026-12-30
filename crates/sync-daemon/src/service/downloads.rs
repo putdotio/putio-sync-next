@@ -1223,7 +1223,7 @@ impl Downloads {
 
     /// Stop every worker and forget the queues. The journal keeps every download.
     fn pause(&mut self) {
-        self.cancel(|_| true);
+        self.cancel_all();
         self.pairs.clear();
         self.recent.clear();
         self.current = None;
@@ -1231,6 +1231,10 @@ impl Downloads {
         self.route = None;
         self.hints = None;
         self.offline = Backoff::default();
+    }
+
+    pub(super) fn cancel_all(&self) {
+        self.cancel(|_| true);
     }
 
     fn cancel(&self, matches: impl Fn(&Worker) -> bool) {

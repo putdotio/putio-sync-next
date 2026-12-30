@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
 use std::task::{Context, Poll as Ready, Waker};
 
 /// How many files one survey moves at most, so that commands and downloads get their turn.
@@ -194,6 +194,7 @@ enum Reply {
 #[derive(Default)]
 struct Completion {
     state: Mutex<Signal>,
+    ready: Condvar,
 }
 
 #[derive(Default)]
@@ -279,6 +280,7 @@ impl Profile {
                     state.reply = Some(result);
                     state.waker.take()
                 };
+                wake.0.ready.notify_one();
                 if let Some(waker) = waker {
                     waker.wake();
                 }
@@ -297,6 +299,28 @@ impl Profile {
     /// a currently running account may publish a verification result.
     pub fn settle_move(&mut self, account: Option<u64>) -> Option<(u64, String, io::Result<()>)> {
         self.settle_move_with(account, &mut |_| Ok(()))
+    }
+
+    /// Only this owner can record a submitted rename. Verification can restart
+    /// from the journal and must not delay shutdown.
+    pub fn drain_move(&mut self, limit: std::time::Duration) -> io::Result<()> {
+        let Some(worker) = self.moving.as_ref().filter(|w| w.armed.is_some()) else {
+            return Ok(());
+        };
+        if !limit.is_zero() {
+            #[cfg(feature = "lab")]
+            if let Some(claim) = self.journal.reserved_move(worker.account, &worker.pair) {
+                event(claim, MoveEvent::WaitingForReply);
+            }
+            let completion = &worker.wake.0;
+            let state = completion.state.lock().unwrap();
+            let (_state, _) = completion
+                .ready
+                .wait_timeout_while(state, limit, |s| s.reply.is_none())
+                .unwrap();
+        }
+        self.settle_move(None)
+            .map_or(Ok(()), |(_, _, result)| result)
     }
 
     pub(in crate::profile) fn settle_move_with(

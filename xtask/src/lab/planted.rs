@@ -110,6 +110,25 @@ const ACCESS: &str =
 #[rustfmt::skip]
 const BUGS: &[Bug] = &[
     Bug {
+        breaks: WAIT,
+        name: "during shutdown a finished move loses its record",
+        file: SERVICE,
+        from: "profile.drain_move(LAST_MOVE)",
+        to: "profile.drain_move(Duration::ZERO)",
+        catch: Catch::Test(
+            "move_wait",
+            "ending_the_service_during_a_move_leaves_nothing_unresolved",
+        ),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "during shutdown a download continues while a move waits",
+        file: SERVICE,
+        from: "fetches.cancel_all();",
+        to: "let _ = fetches;",
+        catch: Catch::Test("move_wait", "ending_with_a_missing_reply_stays_stopped_and_warns"),
+    },
+    Bug {
         breaks: FILES,
         name: "a failed listing keeps a move confirmation",
         file: DOWNLOADS,

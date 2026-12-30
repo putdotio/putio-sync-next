@@ -390,7 +390,7 @@ fn serve(
             }
         };
         if let Ok((Command::End, response)) = incoming {
-            end(&profile, response);
+            end_after_move(&mut profile, &fetches, response);
         }
         if let Ok((
             Command::CancelDownload {
@@ -570,7 +570,7 @@ fn serve(
                 let stopping = matches!(command, Command::Stop);
                 let reply = dispatch(command, &mut response);
                 if stopping && reply.is_err() {
-                    end(&profile, response);
+                    end_after_move(&mut profile, &fetches, response);
                 }
                 response.reply(reply)
             }
@@ -582,10 +582,26 @@ fn serve(
     }
 }
 
+/// How long an ending service waits for the reply to a submitted move.
+const LAST_MOVE: Duration = Duration::from_secs(1);
+
+/// Only this process can record the rename reply. Stop sibling downloads and
+/// persist Stop before giving the drive time to answer.
+fn end_after_move(profile: &mut Profile, fetches: &downloads::Downloads, response: Responder) -> ! {
+    fetches.cancel_all();
+    let saved = profile.stop_on_exit();
+    if saved.is_ok()
+        && let Err(error) = profile.drain_move(LAST_MOVE)
+    {
+        eprintln!("Cannot record the last move: {error}");
+    }
+    reply_end(profile, response, saved)
+}
+
 /// End current work even when the saved choice cannot be verified. Only
 /// acknowledge Stop after the next owner has a durable reason to stay off.
-fn end(profile: &Profile, response: Responder) -> ! {
-    let reply = profile.stop_on_exit().and_then(|()| {
+fn reply_end(profile: &Profile, response: Responder, saved: io::Result<()>) -> ! {
+    let reply = saved.and_then(|()| {
         let mut snapshot = glance(profile, None, None, None)?;
         snapshot.stopped = true;
         tell_move(&mut snapshot, profile);
@@ -863,7 +879,8 @@ impl UploadIo<'_> {
                 let result = request.and_then(|(command, response)| {
                     match self.control(inbox, active, &mut control, &command) {
                         Err(_) if matches!(command, Command::Stop | Command::End) => {
-                            end(control.profile(), response)
+                            let profile = control.profile();
+                            reply_end(profile, response, profile.stop_on_exit())
                         }
                         Ok(None) => inbox.defer(command, response),
                         Ok(Some(snapshot)) => response.reply(Ok(snapshot)),
