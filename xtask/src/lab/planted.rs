@@ -238,6 +238,22 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("events", "returning::a_stage_survives_when_only_its_missing_grandparent_announces_its_return"),
     },
     Bug {
+        breaks: "moving a folder shares one comparison across files",
+        name: "the move plan is discarded after each reply",
+        file: MOVES,
+        from: "plan.waiting = None;",
+        to: "plan.waiting = Some(worker.attempt.clone());",
+        catch: Catch::Core("profile::operation::removals::reserved::scheduled_moves_share_comparisons_even_with_unrelated_files"),
+    },
+    Bug {
+        breaks: "moves follow the current listing",
+        name: "the move plan survives a new listing",
+        file: MOVES,
+        from: "plan.listing.as_ptr() != Arc::as_ptr(catalog)",
+        to: "false",
+        catch: Catch::Core("profile::operation::removals::reserved::stop_and_relisting_each_require_a_new_comparison_between_moves"),
+    },
+    Bug {
         breaks: "a returning folder waits for changes to listed items",
         name: "a returning folder ignores a reversal at rename",
         file: MOVES,
