@@ -3135,6 +3135,17 @@ fn needs_tear(bugs: &[&Bug]) -> bool {
         .any(|bug| matches!(bug.catch, Catch::Hunt(_) | Catch::Downloads(_)))
 }
 
+fn clean_results(
+    first: Result<bool, String>,
+    second: Result<bool, String>,
+) -> Result<bool, String> {
+    match (first, second) {
+        (Ok(a), Ok(b)) => Ok(a && b),
+        (Err(a), Err(b)) => Err(format!("{a}\n{b}")),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
 /// First every check must pass on the unchanged copy. Then each must fail on its bug.
 /// `only` picks the bugs with that text in their name, and `shard` one part of those.
 pub fn check(only: &str, shard: Option<&str>, base: Option<&str>) -> Result<ExitCode, String> {
@@ -3180,9 +3191,10 @@ pub fn check(only: &str, shard: Option<&str>, base: Option<&str>) -> Result<Exit
     };
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(|| run(0));
-        (run(1), first.join().expect("clean check panicked"))
+        let second = run(1);
+        (first.join().expect("clean check panicked"), second)
     });
-    if !(first? && second?) {
+    if !clean_results(first, second)? {
         return Ok(ExitCode::FAILURE);
     }
     let mut missed = 0;
@@ -3235,6 +3247,20 @@ mod tests {
             let text = fs::read_to_string(checkout.join(bug.file)).unwrap();
             assert_ne!(bug.plant(&text).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_failed_clean_test_cannot_hide_a_blocked_check() {
+        let blocked = Err("build failed".to_owned());
+        assert_eq!(clean_results(Ok(false), blocked.clone()), blocked);
+        assert_eq!(clean_results(blocked.clone(), Ok(false)), blocked);
+        assert_eq!(
+            clean_results(blocked, Err("cannot run".into())),
+            Err("build failed\ncannot run".into())
+        );
+        assert_eq!(clean_results(Ok(true), Ok(false)), Ok(false));
+        assert_eq!(clean_results(Ok(false), Ok(true)), Ok(false));
+        assert_eq!(clean_results(Ok(true), Ok(true)), Ok(true));
     }
 
     #[test]
