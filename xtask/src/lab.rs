@@ -123,8 +123,9 @@ fn test_groups(files: &[String], index: usize, count: usize) -> Vec<Vec<&str>> {
             (4, 0, "live") | (4, 1, "door") => 1,
             (4, 2, DOWNLOADS | "add") => 1,
             (4, 2, "commands" | "events") => 2,
-            (4, 3, "autostart" | "crash" | "faults") => 1,
-            (4, 3, "large" | "progress" | "scan") => 2,
+            // Running large scans alongside the queue and system command
+            // checks can exhaust their deadlines on a four-core runner.
+            (4, 3, "autostart" | "crash" | "edits" | "faults" | "large") => 1,
             _ => 0,
         };
         groups[group].extend(["--test", file]);
@@ -139,12 +140,11 @@ fn test_groups(files: &[String], index: usize, count: usize) -> Vec<Vec<&str>> {
         .collect()
 }
 
-/// Run one part of the lab tests. The first part also runs the unit tests.
-fn test(shard: &str) -> Result<ExitCode, String> {
-    let (index, count) = part(shard).ok_or(USAGE)?;
+fn suites() -> Result<Vec<String>, String> {
     let failed = |error: std::io::Error| error.to_string();
     let mut files = Vec::new();
-    for entry in fs::read_dir("crates/sync-lab/tests").map_err(failed)? {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/sync-lab/tests");
+    for entry in fs::read_dir(dir).map_err(failed)? {
         let path = entry.map_err(failed)?.path();
         if path.extension().is_some_and(|kind| kind == "rs") {
             let name = path.file_stem().and_then(|name| name.to_str());
@@ -152,6 +152,13 @@ fn test(shard: &str) -> Result<ExitCode, String> {
         }
     }
     order_suites(&mut files);
+    Ok(files)
+}
+
+/// Run one part of the lab tests. The first part also runs the unit tests.
+fn test(shard: &str) -> Result<ExitCode, String> {
+    let (index, count) = part(shard).ok_or(USAGE)?;
+    let files = suites()?;
     let groups = test_groups(&files, index, count);
     if groups.is_empty() {
         return Err(format!("There are only {} parts.", files.len()));
@@ -349,6 +356,20 @@ mod tests {
             for group in test_groups(&files, index, 4) {
                 assert!(!group.contains(&"--"));
             }
+        }
+    }
+
+    #[test]
+    fn timing_sensitive_queues_and_system_commands_do_not_overlap_large_scans() {
+        let files = super::suites().unwrap();
+        for index in 0..4 {
+            let groups = test_groups(&files, index, 4);
+            let sensitive = groups.iter().filter(|group| {
+                group
+                    .iter()
+                    .any(|name| matches!(*name, "autostart" | "edits" | "large"))
+            });
+            assert!(sensitive.count() <= 1, "overlapping suites: {groups:?}");
         }
     }
 
