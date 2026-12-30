@@ -181,10 +181,10 @@ fn prepare(
             .inspect_err(|_| eprintln!("Opening fixture profile failed."))?,
     };
     #[cfg(not(feature = "fixture"))]
-    let profile = match pin {
-        Some(pin) => Profile::open_pinned(root, pin)?,
-        None => Profile::open(root)?,
-    };
+    let profile = background::outlast(root, std::thread::sleep, || match pin {
+        Some(pin) => Profile::open_pinned(root, pin),
+        None => Profile::open(root),
+    })?;
     if let Some(pin) = pin {
         check_pin(root, pin)?;
     }

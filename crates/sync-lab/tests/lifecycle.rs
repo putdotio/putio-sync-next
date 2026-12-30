@@ -2538,6 +2538,25 @@ fn headless_logout_clears_only_the_selected_profile() -> io::Result<()> {
 }
 
 #[test]
+fn a_service_outlasts_a_command_that_reads_the_stop() -> io::Result<()> {
+    let sync = installed(Library::new(10))?;
+    let lab = &sync.lab;
+    lab.headless(&lab.cloud.token())?.kill()?;
+    let lock = File::open(lab.profile().join("owner.lock"))?;
+    lock.try_lock()?;
+    let mut starting = lab.signing_in(&lab.cloud.token())?;
+    thread::sleep(Duration::from_millis(300));
+    starting.check_running()?;
+    drop(lock);
+    wait("the service did not start", || {
+        starting.check_running()?;
+        Ok(starting
+            .call(Command::Snapshot)
+            .is_ok_and(|seen| seen.account == Some(ACCOUNT)))
+    })
+}
+
+#[test]
 fn headless_logout_with_an_empty_store_is_repeatable() -> io::Result<()> {
     let sync = installed(Library::new(10))?;
     let lab = &sync.lab;
