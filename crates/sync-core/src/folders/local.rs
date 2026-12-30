@@ -662,7 +662,7 @@ pub(crate) fn destination_parent(root: &File, path: &Path) -> io::Result<File> {
 }
 
 /// Open one folder below the paired folder, with the checks that a full scan makes on the way.
-pub(super) fn open_folder(root: &File, path: &Path) -> io::Result<File> {
+pub(crate) fn open_folder(root: &File, path: &Path) -> io::Result<File> {
     let mut seen = std::path::PathBuf::new();
     for part in path.components() {
         seen.push(part);

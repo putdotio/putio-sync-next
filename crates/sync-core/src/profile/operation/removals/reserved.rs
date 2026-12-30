@@ -163,6 +163,233 @@ fn stop_and_relisting_each_require_a_new_comparison_between_moves() -> io::Resul
     Ok(())
 }
 
+fn two_moves(other_folder: bool) -> io::Result<Pair> {
+    use crate::folders::{Catalog, Entry, FileId};
+    let mut pair = Pair::new(&[(2, "a", b"a"), (3, "b", b"b")])?;
+    for (id, bytes) in [(2, b"a"), (3, b"b")] {
+        let request = pair.request(id)?;
+        pair.complete(&request, bytes)?;
+    }
+    pair.catalog = if other_folder {
+        let entries =
+            [(2, 0, "c"), (90, 0, "d"), (3, 90, "file")].map(|(id, parent, name)| Entry {
+                id: FileId::new(id),
+                parent: FileId::new(parent),
+                name: name.into(),
+                directory: id == 90,
+                version: match id {
+                    2 => Some(crate::planner::Version::of(b"a")),
+                    3 => Some(crate::planner::Version::of(b"b")),
+                    _ => None,
+                },
+            });
+        Catalog::new(7, entries)?.with_complete_trees(&[FileId::ROOT])?
+    } else {
+        listing(&[(2, "c", b"a"), (3, "d", b"b")])?
+    };
+    Ok(pair)
+}
+
+fn expect_recomparison(
+    pair: &mut Pair,
+    source: &super::Source,
+    mut observe: impl FnMut(Boundary) -> io::Result<()>,
+) -> io::Result<()> {
+    let listing = Listing {
+        source,
+        pending: &|_| false,
+    };
+    let submitted =
+        pair.profile
+            .continue_moves("films", &listing, &|| Ok(source.clone()), &mut observe)?;
+    if submitted {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline);
+            if let Some((_, _, result)) = pair.profile.settle_move(Some(7)) {
+                result?;
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
+    assert!(pair.profile.move_plan.is_none());
+    assert!(!pair.profile.has_unresolved_moves());
+    Ok(())
+}
+
+#[test]
+fn a_folded_name_blocks_a_cached_file() -> io::Result<()> {
+    // The trailing dot also exercises folding on case-insensitive volumes.
+    for (name, when) in [
+        ("D", Boundary::Compared),
+        ("D", Boundary::Moved),
+        ("d.", Boundary::Moving),
+    ] {
+        let mut pair = two_moves(false)?;
+        let source = pair.source()?;
+        let local = pair.local.join(name);
+        run_source(
+            &mut pair,
+            &source,
+            |_| false,
+            |at| {
+                if when != Boundary::Moving && at == when {
+                    fs::write(&local, b"mine")?;
+                }
+                Ok(())
+            },
+        )?;
+        // A further comparison can already have seen the early collision.
+        if when != Boundary::Compared {
+            assert!(pair.profile.move_plan.is_some());
+        }
+        assert_eq!(fs::read(pair.local.join("c"))?, b"a");
+        expect_recomparison(&mut pair, &source, |at| {
+            if when == Boundary::Moving && at == when {
+                // Even a name added after the cached reservation must win.
+                fs::write(&local, b"mine")?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(fs::read(pair.local.join("b"))?, b"b");
+        assert_eq!(fs::read(local)?, b"mine");
+        fs::remove_file(pair.local.join(name))?;
+        run_source(&mut pair, &source, |_| false, |_| Ok(()))?;
+        assert_eq!(fs::read(pair.local.join("d"))?, b"b");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_different_folder_requires_a_new_comparison_before_creation() -> io::Result<()> {
+    let mut pair = two_moves(true)?;
+    let source = pair.source()?;
+    run_source(&mut pair, &source, |_| false, |_| Ok(()))?;
+    assert_eq!(fs::read(pair.local.join("c"))?, b"a");
+    assert!(pair.profile.move_plan.is_none());
+    fs::create_dir(pair.local.join("D"))?;
+    expect_recomparison(&mut pair, &source, |_| Ok(()))?;
+    assert_eq!(fs::read(pair.local.join("b"))?, b"b");
+    assert!(!pair.local.join("d/file").try_exists()?);
+    Ok(())
+}
+
+fn folder_moves(count: u64) -> io::Result<Pair> {
+    use crate::folders::{Catalog, Entry, FileId};
+    let tree = |folder: &str| {
+        let dir = Entry {
+            id: FileId::new(90),
+            parent: FileId::ROOT,
+            name: folder.into(),
+            directory: true,
+            version: None,
+        };
+        let files = (2..count + 2).map(|id| Entry {
+            id: FileId::new(id),
+            parent: FileId::new(90),
+            name: id.to_string(),
+            directory: false,
+            version: Some(crate::planner::Version::of(id.to_string().as_bytes())),
+        });
+        Catalog::new(7, std::iter::once(dir).chain(files))?.with_complete_trees(&[FileId::ROOT])
+    };
+    let mut pair = Pair::new(&[])?;
+    pair.catalog = tree("old")?;
+    for id in 2..count + 2 {
+        let request = pair.request(id)?;
+        pair.complete(&request, id.to_string().as_bytes())?;
+    }
+    pair.catalog = tree("new")?;
+    Ok(pair)
+}
+
+#[test]
+fn a_folder_rename_reuses_only_sixteen_moves() -> io::Result<()> {
+    let mut pair = folder_moves(17)?;
+    let source = pair.source()?;
+    for id in 2..=18 {
+        let mut compared = false;
+        run_source(
+            &mut pair,
+            &source,
+            |_| false,
+            |at| {
+                compared |= at == Boundary::Compared;
+                Ok(())
+            },
+        )?;
+        assert_eq!(compared, id == 2 || id == 18);
+        let moved = pair.local.join(format!("new/{id}"));
+        assert_eq!(fs::read_to_string(moved)?, id.to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_nested_marker_blocks_either_parent_of_a_cached_move() -> io::Result<()> {
+    for folder in ["old", "new"] {
+        let mut pair = folder_moves(2)?;
+        let source = pair.source()?;
+        run_source(&mut pair, &source, |_| false, |_| Ok(()))?;
+        assert!(pair.profile.move_plan.is_some());
+        let marker = pair.local.join(folder).join(".putio-sync-root");
+        fs::write(marker, "0".repeat(32))?;
+        expect_recomparison(&mut pair, &source, |_| Ok(()))?;
+        assert_eq!(fs::read(pair.local.join("old/3"))?, b"3");
+        assert!(!pair.local.join("new/3").try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_of_case_in_either_parent_invalidates_a_cached_move() -> io::Result<()> {
+    for folder in ["old", "new"] {
+        let mut pair = folder_moves(2)?;
+        let source = pair.source()?;
+        run_source(&mut pair, &source, |_| false, |_| Ok(()))?;
+        assert!(pair.profile.move_plan.is_some());
+        let original = pair.local.join(folder);
+        let renamed = pair.local.join(folder.to_uppercase());
+        fs::rename(&original, &renamed)?;
+        expect_recomparison(&mut pair, &source, |_| Ok(()))?;
+        fs::rename(&renamed, &original)?;
+        assert_eq!(fs::read(pair.local.join("old/3"))?, b"3");
+        assert!(!pair.local.join("new/3").try_exists()?);
+        run_source(&mut pair, &source, |_| false, |_| Ok(()))?;
+        assert_eq!(fs::read(pair.local.join("new/3"))?, b"3");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_replaced_destination_is_not_the_cached_folder() -> io::Result<()> {
+    let mut pair = folder_moves(2)?;
+    let source = pair.source()?;
+    run_source(&mut pair, &source, |_| false, |_| Ok(()))?;
+    assert!(pair.profile.move_plan.is_some());
+    fs::rename(pair.local.join("new"), pair.local.join("saved"))?;
+    fs::create_dir(pair.local.join("new"))?;
+    expect_recomparison(&mut pair, &source, |_| Ok(()))?;
+    assert!(fs::read_dir(pair.local.join("new"))?.next().is_none());
+    assert_eq!(fs::read(pair.local.join("old/3"))?, b"3");
+    Ok(())
+}
+
+#[test]
+fn an_edited_cached_source_does_not_create_its_destination_folder() -> io::Result<()> {
+    let mut pair = folder_moves(2)?;
+    let source = pair.source()?;
+    run_source(&mut pair, &source, |_| false, |_| Ok(()))?;
+    assert!(pair.profile.move_plan.is_some());
+    fs::rename(pair.local.join("new"), pair.local.join("saved"))?;
+    fs::write(pair.local.join("old/3"), b"edited")?;
+    expect_recomparison(&mut pair, &source, |_| Ok(()))?;
+    assert!(!pair.local.join("new").try_exists()?);
+    assert_eq!(fs::read(pair.local.join("old/3"))?, b"edited");
+    Ok(())
+}
+
 fn nested() -> io::Result<Pair> {
     use crate::folders::{Catalog, Entry, FileId};
     let tree = |name: &str| {
