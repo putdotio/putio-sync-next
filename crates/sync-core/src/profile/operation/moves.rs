@@ -5,16 +5,18 @@ use super::removals::Listing;
 use super::{Boundary, Profile, Source, stale, unattended};
 use crate::filenames::Directory;
 use crate::folders::{
-    Mode, Move, Poll, Reason, Stamp, Subfolder, Successor, descendant, directory_key,
+    Catalog, Mode, Move, Moves, Poll, Reason, Stamp, Subfolder, Successor, descendant,
+    directory_key, open_folder,
 };
 #[cfg(feature = "lab")]
 use crate::profile::MoveEvent;
 use crate::profile::journal::{Armed, MoveReservation};
 use crate::profile::reads::Digest;
-use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
+use rustix::fs::{AtFlags, Dir, RenameFlags, renameat_with, statat};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
@@ -22,6 +24,33 @@ use std::task::{Context, Poll as Ready, Waker};
 
 /// How many files one survey moves at most, so that commands and downloads get their turn.
 pub(super) const MOVES: usize = 16;
+
+/// Candidates only. The next file needs a fresh reservation and all the usual
+/// checks, and cannot proceed until verification commits this attempt.
+pub(in crate::profile) struct MovePlan {
+    root: Directory,
+    identity: Vec<u8>,
+    listing: std::sync::Weak<Catalog>,
+    revision: u64,
+    epoch: u64,
+    cursor: u64,
+    waiting: Option<String>,
+    ready: Vec<Move>,
+    parents: [Vec<u8>; 2],
+}
+
+struct Parents {
+    keys: [Vec<u8>; 2],
+    cached: bool,
+}
+
+struct Batch<'a> {
+    root: &'a Directory,
+    identity: &'a [u8],
+    scope: &'a [u8],
+    moves: &'a mut Moves,
+    parents: Option<&'a [Vec<u8>; 2]>,
+}
 
 #[cfg(feature = "lab")]
 static MOVE: std::sync::OnceLock<fn(u64, MoveEvent)> = std::sync::OnceLock::new();
@@ -31,6 +60,7 @@ struct Location {
     bindings: crate::folders::Bindings,
     settings: crate::folders::Settings,
     claim: MoveReservation,
+    cached: bool,
     #[cfg(test)]
     fault: Option<RenameFault>,
 }
@@ -47,17 +77,45 @@ thread_local! {
     pub(super) static RENAME_FAULT: std::cell::Cell<Option<RenameFault>> = const { std::cell::Cell::new(None) };
 }
 
+// A case-only rename can leave both the directory key and a lookup by the
+// previous name unchanged. The comparison uses the spelling on disk.
+fn listed_path(root: &File, path: &Path) -> io::Result<bool> {
+    let mut dir = root.try_clone()?;
+    let mut parts = path.iter().peekable();
+    while let Some(name) = parts.next() {
+        let mut listed = false;
+        for entry in Dir::read_from(&dir)? {
+            if entry?.file_name().to_bytes() == name.as_bytes() {
+                listed = true;
+                break;
+            }
+        }
+        if !listed {
+            return Ok(false);
+        }
+        if parts.peek().is_some() {
+            dir = descendant(&dir, Path::new(name))?;
+        }
+    }
+    Ok(true)
+}
+
 impl Location {
-    fn parents(&self) -> io::Result<[File; 2]> {
-        let claim = &self.claim;
-        let dir = self.bindings.recovery_root(
+    fn root(&self) -> io::Result<File> {
+        self.bindings.recovery_root(
             &self.root,
             &self.settings,
-            &claim.root,
-            &claim.identity,
-        )?;
-        let old = descendant(&dir, claim.from.parent().ok_or_else(stale)?)?;
-        let new = descendant(&dir, claim.to.parent().ok_or_else(stale)?)?;
+            &self.claim.root,
+            &self.claim.identity,
+        )
+    }
+
+    fn parents(&self) -> io::Result<[File; 2]> {
+        let claim = &self.claim;
+        let dir = self.root()?;
+        let open = if self.cached { open_folder } else { descendant };
+        let old = open(&dir, claim.from.parent().ok_or_else(stale)?)?;
+        let new = open(&dir, claim.to.parent().ok_or_else(stale)?)?;
         if [directory_key(&old)?, directory_key(&new)?] != claim.parents {
             return Err(stale());
         }
@@ -71,10 +129,39 @@ impl Location {
         Ok((leaf(&self.claim.from)?, leaf(&self.claim.to)?))
     }
 
+    // Only the worker enumerates names. Reopen both parents after the read:
+    // a marker, a replacement directory or an edit can arrive while it runs.
+    fn cached_ready(&self, to: &File, stamp: Stamp) -> io::Result<bool> {
+        let (name, target) = self.names()?;
+        let root = self.root()?;
+        let folder = self.claim.to.parent().ok_or_else(stale)?;
+        if !listed_path(&root, &self.claim.from)? || !listed_path(&root, folder)? {
+            return Ok(false);
+        }
+        let folded = crate::filenames::key(target);
+        for entry in Dir::read_from(to)? {
+            let entry = entry?;
+            let local = entry.file_name().to_str().map_err(|_| stale())?;
+            if crate::filenames::key(local) == folded {
+                return Ok(false);
+            }
+        }
+        let [from, to] = self.parents()?;
+        Ok(
+            is_file(&from, name, self.claim.expected.identity)? == Some(stamp)
+                && absent(&to, target)?,
+        )
+    }
+
     fn rename(&self, [from, to]: [File; 2], stamp: Stamp) -> io::Result<Reply> {
         let (name, target) = self.names()?;
         #[cfg(feature = "lab")]
         event(&self.claim, MoveEvent::BeforeRename);
+        if self.cached && !matches!(self.cached_ready(&to, stamp), Ok(true)) {
+            #[cfg(feature = "lab")]
+            event(&self.claim, MoveEvent::Returned);
+            return Ok(Reply::NotSubmitted);
+        }
         let call = || renameat_with(&from, name, &to, target, RenameFlags::NOREPLACE);
         #[cfg(test)]
         let result = match self.fault {
@@ -178,6 +265,19 @@ impl Location {
     }
 }
 
+#[test]
+fn a_cached_path_requires_the_listed_spelling_of_every_component() -> io::Result<()> {
+    let local = tempfile::tempdir()?;
+    let root = File::open(local.path())?;
+    std::fs::create_dir_all(local.path().join("new/season"))?;
+    std::fs::write(local.path().join("new/season/film"), b"mine")?;
+    assert!(listed_path(&root, Path::new("new/season/film"))?);
+    for changed in ["NEW/season/film", "new/SEASON/film", "new/season/FILM"] {
+        assert!(!listed_path(&root, Path::new(changed))?, "{changed}");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "lab")]
 fn event(claim: &MoveReservation, at: MoveEvent) {
     if let Some(event) = MOVE.get() {
@@ -187,6 +287,7 @@ fn event(claim: &MoveReservation, at: MoveEvent) {
 
 enum Reply {
     Moved,
+    NotSubmitted,
     Unmoved(io::Error),
     Verified(Digest),
 }
@@ -231,6 +332,7 @@ pub(in crate::profile) struct Worker {
 impl Profile {
     fn location(&self, claim: MoveReservation) -> io::Result<Location> {
         Ok(Location {
+            cached: false,
             #[cfg(test)]
             fault: RENAME_FAULT.take(),
             root: self.root.clone(),
@@ -340,6 +442,10 @@ impl Profile {
             .take()?;
         let worker = self.moving.take()?;
         let result = result.and_then(|reply| match (worker.armed, reply) {
+            (Some(armed), Reply::NotSubmitted) => {
+                self.move_plan = None;
+                self.journal.release_unmoved(armed)
+            }
             (Some(armed), Reply::Moved) => {
                 self.journal.acknowledge_move(
                     &self.root,
@@ -368,7 +474,19 @@ impl Profile {
                     return Ok(());
                 }
                 self.running()?;
-                self.journal.finish_move(&digest, &worker.attempt, observe)
+                let plan = self.move_plan.take();
+                let cursor = self.runtime()?.0;
+                self.journal
+                    .finish_move(&digest, &worker.attempt, observe)?;
+                if let Some(mut plan) = plan
+                    && plan.waiting.as_ref() == Some(&worker.attempt)
+                    && plan.cursor == cursor
+                {
+                    plan.waiting = None;
+                    plan.cursor = self.runtime()?.0;
+                    self.move_plan = Some(plan);
+                }
+                Ok(())
             }
             _ => Err(stale()),
         });
@@ -380,7 +498,7 @@ impl Profile {
         key: &[u8],
         file: &Move,
         mut next: Successor,
-        dirs: (&File, &File),
+        parents: &Parents,
         current: impl FnOnce() -> bool,
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
     ) -> io::Result<bool> {
@@ -398,7 +516,6 @@ impl Profile {
         let ops = self.records(key, vec![next])?;
         let op = ops.last().ok_or_else(stale)?;
         let (root, identity) = op.root();
-        let parents = [directory_key(dirs.0)?, directory_key(dirs.1)?];
         let claim = MoveReservation {
             attempt: crate::folders::nonce()?,
             root: root.clone(),
@@ -406,13 +523,14 @@ impl Profile {
             revision: self.revision,
             from: file.path.clone(),
             to: file.folder.join(target),
-            parents,
+            parents: parents.keys.clone(),
             file: file.id,
             expected: file.file,
             records: ops,
             returned: false,
         };
-        let location = self.location(claim)?;
+        let mut location = self.location(claim)?;
+        location.cached = parents.cached;
         let Some(armed) = self.journal.reserve_move(location.claim.clone())? else {
             return Ok(false);
         };
@@ -536,6 +654,61 @@ impl Profile {
         observe: &mut impl FnMut(Boundary) -> io::Result<()>,
         scheduled: bool,
     ) -> io::Result<BTreeSet<u64>> {
+        let batch = Batch {
+            root: &scan.baseline.directory,
+            identity: &scan.identity,
+            scope: &scan.scope,
+            moves: &mut scan.moves,
+            parents: None,
+        };
+        self.move_batch(key, batch, listing, read, observe, scheduled)
+    }
+
+    pub(super) fn continue_moves(
+        &mut self,
+        pair: &str,
+        listing: &Listing<'_>,
+        read: &impl Fn() -> io::Result<Source>,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if self.moving.is_some() || !self.move_plan.as_ref().is_some_and(|p| p.root.pair == pair) {
+            return Ok(false);
+        }
+        let plan = self.move_plan.take().unwrap();
+        let catalog = &listing.source.catalog;
+        if plan.waiting.is_some()
+            || plan.listing.as_ptr() != Arc::as_ptr(catalog)
+            || plan.revision != self.revision
+            || plan.epoch != self.move_epoch.load(Ordering::Relaxed)
+            || plan.cursor != self.runtime()?.0
+        {
+            return Ok(false);
+        }
+        self.journal.check_pair(catalog.account(), pair)?;
+        self.available_settings(catalog, pair)?;
+        let key = crate::profile::journal::scope(&plan.root, &plan.identity)?;
+        let mut moves = Moves::default();
+        moves.ready = plan.ready;
+        let batch = Batch {
+            root: &plan.root,
+            identity: &plan.identity,
+            scope: &plan.identity,
+            moves: &mut moves,
+            parents: Some(&plan.parents),
+        };
+        self.move_batch(&key, batch, listing, read, observe, true)?;
+        Ok(self.unresolved_move(catalog.account(), pair))
+    }
+
+    fn move_batch(
+        &mut self,
+        key: &[u8],
+        scan: Batch<'_>,
+        listing: &Listing<'_>,
+        read: &impl Fn() -> io::Result<Source>,
+        observe: &mut impl FnMut(Boundary) -> io::Result<()>,
+        scheduled: bool,
+    ) -> io::Result<BTreeSet<u64>> {
         let source = listing.source;
         let pending = listing.pending;
         let current = |next: &Move| !pending(next.id) && !next.over.is_some_and(pending);
@@ -549,7 +722,7 @@ impl Profile {
         if ready.is_empty() || !self.journal.can_resume(key) {
             return Ok(BTreeSet::new());
         }
-        let root = &scan.baseline.directory;
+        let root = scan.root;
         if read()?.catalog != source.catalog {
             return Err(stale());
         }
@@ -588,7 +761,18 @@ impl Profile {
                     keep(self, &next, Reason::FolderRemoved);
                     continue;
                 }
-                if !folders.contains_key(&next.folder) {
+                if let Some(parents) = scan.parents {
+                    // Only a fresh comparison may authorize creating a folder.
+                    let Ok(to) = open_folder(&dir, &next.folder) else {
+                        return Ok(BTreeSet::new());
+                    };
+                    let at = directory_key(&to)?;
+                    if at != parents[1] {
+                        return Ok(BTreeSet::new());
+                    }
+                    self.journal.check_parent(&at)?;
+                    folders.insert(next.folder.clone(), (to, at));
+                } else if !folders.contains_key(&next.folder) {
                     let opened =
                         self.open_destination(source, &root.pair, next.id)
                             .and_then(|open| match open {
@@ -613,11 +797,11 @@ impl Profile {
                 }
                 let (_, at) = &folders[&next.folder];
                 let (identity, subfolder) = if next.folder.as_os_str().is_empty() {
-                    (scan.identity.clone(), None)
+                    (scan.identity.to_vec(), None)
                 } else {
                     let subfolder = Subfolder {
                         root: root.parent,
-                        root_identity: scan.identity.clone(),
+                        root_identity: scan.identity.to_vec(),
                         path: next.folder.clone(),
                     };
                     (subfolder.key_of(at.clone())?, Some(subfolder))
@@ -651,11 +835,19 @@ impl Profile {
                 let old = file.path.parent().unwrap_or(Path::new(""));
                 let name = file.path.file_name().and_then(|name| name.to_str());
                 let name = name.ok_or_else(stale)?;
-                let (to, _) = &folders[&file.folder];
-                let unchanged = descendant(&dir, old).and_then(|from| {
+                let (to, at) = &folders[&file.folder];
+                let open = if scan.parents.is_some() {
+                    open_folder
+                } else {
+                    descendant
+                };
+                let unchanged = open(&dir, old).and_then(|from| {
                     let same = is_file(&from, name, file.file.identity)? == Some(file.stamp);
                     Ok(same.then_some(from))
                 });
+                if scan.parents.is_some() && !matches!(unchanged, Ok(Some(_))) {
+                    return Ok(BTreeSet::new());
+                }
                 if !scheduled {
                     observe(Boundary::Moving)?;
                 }
@@ -679,9 +871,38 @@ impl Profile {
                                     .over
                                     .is_some_and(|id| source.catalog.ancestors(id).any(pending))
                         };
+                        let parents = Parents {
+                            keys: [directory_key(&from)?, at.clone()],
+                            cached: scan.parents.is_some(),
+                        };
+                        if scan.parents.is_some_and(|keys| keys != &parents.keys) {
+                            return Ok(BTreeSet::new());
+                        }
                         if self.moving.is_none()
-                            && self.scheduled_move(key, file, next, (&from, to), fresh, observe)?
+                            && self.scheduled_move(key, file, next, &parents, fresh, observe)?
                         {
+                            // Reuse only a consecutive run between these same parents.
+                            let reusable = |next: &Move| {
+                                next.over.is_none()
+                                    && next.folder == file.folder
+                                    && next.path.parent() == file.path.parent()
+                            };
+                            if let Some(worker) = &self.moving
+                                && file.over.is_none()
+                                && ready.peek().is_some_and(reusable)
+                            {
+                                self.move_plan = Some(Box::new(MovePlan {
+                                    root: root.clone(),
+                                    identity: scan.identity.to_vec(),
+                                    listing: Arc::downgrade(&source.catalog),
+                                    revision: worker.revision,
+                                    epoch: worker.epoch,
+                                    cursor: self.runtime()?.0,
+                                    waiting: Some(worker.attempt.clone()),
+                                    parents: parents.keys,
+                                    ready: ready.take(MOVES - 1).take_while(reusable).collect(),
+                                }));
+                            }
                             return Ok(BTreeSet::from([file.id]));
                         }
                         keep(
@@ -712,7 +933,7 @@ impl Profile {
                 match attempt() {
                     Ok(Some(stamp)) => {
                         digests.push(Digest {
-                            scope: scan.scope.clone(),
+                            scope: scan.scope.to_vec(),
                             inode: file.file.identity,
                             stamp,
                             content: file.file.content,

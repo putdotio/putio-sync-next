@@ -26,12 +26,12 @@ use local::Location;
 pub(crate) use local::{BORN, READS, REUSED};
 pub(crate) use local::{
     Outcome, Root, Staging, Stamp, Volume, capture, create_folders, descendant, destination_parent,
-    directory_key, first_missing, read_existing, receipt, volume,
+    directory_key, first_missing, open_folder, read_existing, receipt, volume,
 };
 pub use local::{
     RECONNECT, access, before_read, closed_folder, destination_was_missing, root_was_missing,
 };
-pub(crate) use moves::{Installed, Move};
+pub(crate) use moves::{Installed, Move, Moves};
 pub use moves::{Kept, Reason, Taken, Twin};
 pub(crate) use plan::{
     Cancellation, OriginalSurvey, PairHistory, Poll, Request, Subfolder, Successor,

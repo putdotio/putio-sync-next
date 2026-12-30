@@ -51,6 +51,8 @@ pub enum Boundary {
     Installed,
     Recording,
     Committed,
+    #[cfg(test)]
+    Compared,
     /// Before a file moves to its place on put.io.
     Moving,
     /// A successful reply exists, but SQLite has not committed it yet.
