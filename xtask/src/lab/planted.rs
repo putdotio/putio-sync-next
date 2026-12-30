@@ -1,5 +1,7 @@
 //! Known bugs that the lab must catch. Each one changes a scratch copy of the sources.
 
+mod affected;
+
 use super::{HUNT_SEED, STEP, part, target, tear};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -3022,51 +3024,178 @@ impl Catch {
     }
 }
 
-/// One part of the bugs. Those that need the hunt stay together, because each part first runs its
-/// checks without a bug, and a clean hunt is slow.
-fn split<'a>(mut bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
-    let (index, count) = part(shard)?;
+/// Approximate Linux seconds, including the clean test. These estimates only
+/// affect placement. A new test needs no timing entry to run.
+fn weight(catch: &Catch) -> usize {
+    match catch {
+        Catch::Hunt(_) => 7,
+        Catch::Downloads(_) => 25,
+        Catch::Test("door", "a_wait_at_any_open_never_looks_like_another_folder") => 180,
+        Catch::Test("door", "many_waiting_folders_pause_only_their_own_pairs") => 160,
+        Catch::Test("door", _) => 55,
+        Catch::Test(
+            _,
+            "apply_works_while_files_arrive"
+            | "a_put_io_folder_that_is_gone_says_which_one_and_what_helps"
+            | "a_service_that_starts_while_signals_wait_still_obeys_them"
+            | "add_reports_a_count_once_during_a_wait_and_stop_cancels_it",
+        ) => 75,
+        Catch::Test("restore" | "live", _) => 70,
+        Catch::Test("truth" | "status", _) => 50,
+        Catch::Test("events" | "downloads" | "sign_in" | "short" | "edits", _) => 30,
+        Catch::Core(_) | Catch::Test("commands", _) => 20,
+        _ => 13,
+    }
+}
+
+/// Keep related tests together so they can reuse builds and clean runs.
+fn weighted(mut bugs: Vec<&Bug>) -> Vec<(&Bug, usize)> {
     bugs.sort_by_key(|bug| match bug.catch {
         Catch::Hunt(_) => 0,
         Catch::Downloads(_) => 1,
         _ => 2,
     });
-    let edge = |index: usize| index * bugs.len() / count;
-    let bugs = bugs[edge(index)..edge(index + 1)].to_vec();
-    (!bugs.is_empty()).then_some(bugs)
+    let mut previous = None;
+    bugs.into_iter()
+        .map(|bug| {
+            let check = bug.catch.check();
+            let first = previous.replace(check) != Some(check);
+            let hunt = matches!(bug.catch, Catch::Hunt(_) | Catch::Downloads(_));
+            (
+                bug,
+                weight(&bug.catch) + if first && hunt { 100 } else { 0 },
+            )
+        })
+        .collect()
+}
+
+fn split<'a>(bugs: Vec<&'a Bug>, shard: &str) -> Option<Vec<&'a Bug>> {
+    let (index, count) = part(shard)?;
+    if count > bugs.len() {
+        return None;
+    }
+    let bugs = weighted(bugs);
+    let total: usize = bugs.iter().map(|(_, cost)| cost).sum();
+    let mut sum = 0;
+    let mut group = 0;
+    let mut selected = Vec::new();
+    for (i, &(bug, cost)) in bugs.iter().enumerate() {
+        // Place the midpoint of this case, leaving at least one case per shard.
+        let target = (sum + cost / 2) * count / total;
+        if i > 0 && group + 1 < count && (target > group || bugs.len() - i == count - group - 1) {
+            group += 1;
+        }
+        if group == index {
+            selected.push(bug);
+        }
+        sum += cost;
+    }
+    Some(selected)
+}
+
+fn selected(base: Option<&str>) -> Result<Vec<&'static Bug>, String> {
+    let mut bugs = match base {
+        Some(base) => affected::since(base)?,
+        None => BUGS.iter().collect(),
+    };
+    // These tests replace systemd.
+    if !cfg!(target_os = "linux") {
+        bugs.retain(|bug| !matches!(bug.catch, Catch::Test("autostart", _)));
+    }
+    Ok(bugs)
+}
+
+fn shards(bugs: Vec<&Bug>) -> Vec<String> {
+    let size = bugs.len();
+    let seconds: usize = weighted(bugs).iter().map(|(_, cost)| cost).sum();
+    // Leave room for startup and compilation in a five-minute PR run.
+    let count = seconds.div_ceil(210).min(12).min(size);
+    (1..=count).map(|n| format!("{n}/{count}")).collect()
+}
+
+pub fn matrix(base: Option<&str>) -> Result<ExitCode, String> {
+    let bugs = selected(base)?;
+    let size = bugs.len();
+    let mut jobs = Vec::new();
+    for shard in shards(bugs.clone()) {
+        let cases = split(bugs.clone(), &shard).ok_or("Invalid mutation shard.")?;
+        jobs.push(serde_json::json!({"shard": shard, "tear": needs_tear(&cases)}));
+    }
+    eprintln!(
+        "Selected {size} of {} planted bugs. Jobs: {}.",
+        BUGS.len(),
+        jobs.len()
+    );
+    println!("{}", serde_json::json!(jobs));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn needs_tear(bugs: &[&Bug]) -> bool {
+    bugs.iter()
+        .any(|bug| matches!(bug.catch, Catch::Hunt(_) | Catch::Downloads(_)))
+}
+
+fn clean_results(
+    first: Result<bool, String>,
+    second: Result<bool, String>,
+) -> Result<bool, String> {
+    match (first, second) {
+        (Ok(a), Ok(b)) => Ok(a && b),
+        (Err(a), Err(b)) => Err(format!("{a}\n{b}")),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
 }
 
 /// First every check must pass on the unchanged copy. Then each must fail on its bug.
 /// `only` picks the bugs with that text in their name, and `shard` one part of those.
-pub fn check(only: &str, shard: &str) -> Result<ExitCode, String> {
-    tear()?;
-    // These tests replace systemd.
-    let runs =
-        |bug: &&Bug| cfg!(target_os = "linux") || !matches!(bug.catch, Catch::Test("autostart", _));
-    let named = |bug: &&Bug| bug.name.contains(only);
-    let bugs: Vec<_> = BUGS.iter().filter(runs).filter(named).collect();
+pub fn check(only: &str, shard: Option<&str>, base: Option<&str>) -> Result<ExitCode, String> {
+    let mut bugs = selected(base)?;
+    bugs.retain(|bug| bug.name.contains(only));
     if bugs.is_empty() {
+        if base.is_some() {
+            if shard.is_some() {
+                return Err("The requested shard has no affected bugs.".into());
+            }
+            println!("No affected planted bugs.");
+            return Ok(ExitCode::SUCCESS);
+        }
         return Err(format!("No planted bug has {only:?} in its name."));
     }
     let count = bugs.len();
-    let bugs = split(bugs, shard)
+    let bugs = split(bugs, shard.unwrap_or("1/1"))
         .ok_or_else(|| format!("Use --shard 1/N to N/N, with N up to {count}."))?;
+    if needs_tear(&bugs) {
+        tear()?;
+    }
     let copy = Copy::new()?;
-    let mut clean = Vec::new();
-    for bug in &bugs {
-        let name = bug.catch.check();
-        if clean.contains(&name) {
-            continue;
+    let mut seen = std::collections::HashSet::new();
+    let clean: Vec<_> = bugs
+        .iter()
+        .filter(|b| seen.insert(b.catch.check()))
+        .collect();
+    // Cargo serializes builds in this target directory. Overlap the waiting
+    // tests in two lanes, then join both before changing any source file.
+    let run = |lane| -> Result<bool, String> {
+        for bug in clean.iter().skip(lane).step_by(2) {
+            let name = bug.catch.check();
+            copy.build(&bug.catch)?;
+            let (passed, text) = copy.run(&bug.catch)?;
+            if !passed || !bug.catch.passed_in(&text) {
+                println!("{text}");
+                println!("FAILED without a planted bug: {name}");
+                return Ok(false);
+            }
+            println!("passes without a bug: {name}");
         }
-        clean.push(name);
-        copy.build(&bug.catch)?;
-        let (passed, text) = copy.run(&bug.catch)?;
-        if !passed || !bug.catch.passed_in(&text) {
-            println!("{text}");
-            println!("FAILED without a planted bug: {name}");
-            return Ok(ExitCode::FAILURE);
-        }
-        println!("passes without a bug: {name}");
+        Ok(true)
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| run(0));
+        let second = run(1);
+        (first.join().expect("clean check panicked"), second)
+    });
+    if !clean_results(first, second)? {
+        return Ok(ExitCode::FAILURE);
     }
     let mut missed = 0;
     for bug in &bugs {
@@ -3117,6 +3246,41 @@ mod tests {
         for bug in BUGS {
             let text = fs::read_to_string(checkout.join(bug.file)).unwrap();
             assert_ne!(bug.plant(&text).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_failed_clean_test_cannot_hide_a_blocked_check() {
+        let blocked = Err("build failed".to_owned());
+        assert_eq!(clean_results(Ok(false), blocked.clone()), blocked);
+        assert_eq!(clean_results(blocked.clone(), Ok(false)), blocked);
+        assert_eq!(
+            clean_results(blocked, Err("cannot run".into())),
+            Err("build failed\ncannot run".into())
+        );
+        assert_eq!(clean_results(Ok(true), Ok(false)), Ok(false));
+        assert_eq!(clean_results(Ok(false), Ok(true)), Ok(false));
+        assert_eq!(clean_results(Ok(true), Ok(true)), Ok(true));
+    }
+
+    #[test]
+    fn the_matrix_grows_with_work_and_keeps_every_selected_bug() {
+        assert!(shards(Vec::new()).is_empty());
+        assert_eq!(shards(vec![&BUGS[0]]), ["1/1"]);
+        for size in [2, 17, 49, BUGS.len()] {
+            let bugs: Vec<_> = BUGS.iter().take(size).collect();
+            let plan = shards(bugs.clone());
+            assert!(!plan.is_empty() && plan.len() <= 12);
+            let mut names = Vec::new();
+            for shard in plan {
+                let cases = split(bugs.clone(), &shard).unwrap();
+                assert!(!cases.is_empty());
+                names.extend(cases.iter().map(|b| b.name));
+            }
+            names.sort_unstable();
+            let mut expected: Vec<_> = bugs.iter().map(|b| b.name).collect();
+            expected.sort_unstable();
+            assert_eq!(names, expected);
         }
     }
 

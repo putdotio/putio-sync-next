@@ -4,19 +4,91 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  # Finish the active main run. Only the newest pending tree needs another full run.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  changes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 1
+    outputs:
+      docs: ${{ steps.diff.outputs.docs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the merge diff
+        id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$(git rev-parse HEAD^1)" = "$BASE"
+            # Check the entire merge diff, including deleted paths and both sides of renames.
+            if git diff --quiet --no-renames "$BASE" HEAD -- . ':!README.md' ':!CONTRIBUTING.md' ':!.agents/**/*.md'; then
+              git diff --check "$BASE" HEAD
+              echo 'docs=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo 'docs=false' >> "$GITHUB_OUTPUT"
+
+  # Let the workspace and lab start while xtask calculates the mutation jobs.
+  plan:
+    needs: changes
+    if: needs.changes.outputs.docs == 'false'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: planner
+        with:
+          path: target/debug
+          key: planner-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Choose planted bugs
+        id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-self-update
+          cargo fetch --locked --target host-tuple
+          shards=$(cargo xtask lab matrix ${BASE:+"$BASE"})
+          jq -e '
+            length as $n |
+            type == "array" and $n <= 12 and
+            map(.shard) == [range(1; $n + 1) | "\(.)/\($n)"] and
+            all(.[]; (.tear | type) == "boolean")
+          ' <<< "$shards"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.planner.outputs.cache-hit != 'true'
+        with:
+          path: target/debug
+          key: ${{ steps.planner.outputs.cache-primary-key }}
+
   linux:
+    needs: changes
+    if: needs.changes.outputs.docs == 'false'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -30,7 +102,7 @@ jobs:
           key: linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: linux-
       - name: Verify offline, except the lab
-        run: bash testing/environments/ci.sh 'cargo xtask doctor && cargo xtask verify --without-lab --json'
+        run: bash testing/environments/ci.sh 'cargo xtask doctor && RUST_TEST_THREADS=8 cargo xtask verify --without-lab --json'
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main'
         with:
@@ -38,6 +110,8 @@ jobs:
           key: linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
 
   lab:
+    needs: changes
+    if: needs.changes.outputs.docs == 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -52,17 +126,25 @@ jobs:
         id: cache
         with:
           path: target
-          key: lab-${{ strategy.job-index }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: lab-${{ strategy.job-index }}-
+          # All four jobs can start from the first job's dependency build.
+          key: lab-0-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: lab-0-
       - name: Test the daemon in the lab offline
         run: bash testing/environments/ci.sh 'cargo xtask lab test --shard ${{ matrix.shard }}'
       - name: Check out the earlier daemon that can reject Stop and keep running
+        id: earlier
         if: matrix.shard == '4/4'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: 139e3d15fc51a0e784a7755984a27aea5647238b
           path: previous
           persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.shard == '4/4'
+        id: previous
+        with:
+          path: ${{ runner.temp }}/previous
+          key: previous-${{ steps.earlier.outputs.commit }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Fill a small drive
         if: matrix.shard == '4/4'
         env:
@@ -72,17 +154,24 @@ jobs:
           RUSTFLAGS: -Dwarnings
         run: |
           unset RUSTUP_TOOLCHAIN
-          cargo build --locked --manifest-path previous/Cargo.toml --target-dir "$RUNNER_TEMP/previous" -p sync-lab --bin lab-daemon --bin lab-cli
+          CARGO_INCREMENTAL=0 cargo build --locked --manifest-path previous/Cargo.toml --target-dir "$RUNNER_TEMP/previous" -p sync-lab --bin lab-daemon --bin lab-cli
           mkdir "$SYNC_LAB_SMALL_DRIVE"
           sudo mount -t tmpfs -o size=4m,mode=777 tmpfs "$SYNC_LAB_SMALL_DRIVE"
           cargo test --frozen -p sync-lab --test commands --test downloads --test edits --test lifecycle --test move_status -- --ignored --test-threads 1
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.shard == '4/4' && steps.previous.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/previous
+          key: ${{ steps.previous.outputs.cache-primary-key }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && strategy.job-index == 0 && steps.cache.outputs.cache-hit != 'true'
         with:
           path: target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   work:
+    needs: changes
+    if: needs.changes.outputs.docs == 'false'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -109,40 +198,92 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   bugs:
+    name: bugs (${{ matrix.shard }})
+    needs: plan
+    if: needs.plan.result == 'success' && needs.plan.outputs.shards != '[]'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1/12, 2/12, 3/12, 4/12, 5/12, 6/12, 7/12, 8/12, 9/12, 10/12, 11/12, 12/12]
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
       - name: Install Tear
+        if: matrix.tear
         env:
           NAME: tear-0.4.0-x86_64-unknown-linux-gnu
           SHA256: 2f1b9d104b7f88c412cfd1c900f65d94dfa3154814ec979ac7695ab4a194b6d5
         run: |
           cd "$RUNNER_TEMP"
-          curl -fsSLO "https://github.com/anomalyco/tear/releases/download/v0.4.0/$NAME.tar.gz"
+          curl --retry 2 -fsSLO "https://github.com/anomalyco/tear/releases/download/v0.4.0/$NAME.tar.gz"
           echo "$SHA256  $NAME.tar.gz" | sha256sum -c -
           tar -xzf "$NAME.tar.gz"
           echo "$RUNNER_TEMP/$NAME" >> "$GITHUB_PATH"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug
+          key: planner-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with:
           path: target/lab-planted/target
-          key: bugs-${{ strategy.job-index }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: bugs-${{ strategy.job-index }}-
-      - name: Check that the lab catches every planted bug
+          key: bugs-0-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: bugs-0-
+      - name: Check the selected bugs against clean and broken builds
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          SHARD: ${{ matrix.shard }}
+        shell: bash
         run: |
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-self-update
-          cargo fetch --locked
-          cargo xtask lab check --shard ${{ matrix.shard }}
+          cargo fetch --locked --target host-tuple
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$(git rev-parse HEAD^1)" = "$BASE"
+            args+=(--since "$BASE")
+          fi
+          cargo xtask lab check "${args[@]}" --shard "$SHARD"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && strategy.job-index == 0 && steps.cache.outputs.cache-hit != 'true'
         with:
           path: target/lab-planted/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  verify:
+    if: always()
+    needs: [changes, plan, linux, lab, work, bugs]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 1
+    steps:
+      - name: Require all planned results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          DOCS: ${{ needs.changes.outputs.docs }}
+          PLAN: ${{ needs.plan.result }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+          LINUX: ${{ needs.linux.result }}
+          LAB: ${{ needs.lab.result }}
+          WORK: ${{ needs.work.result }}
+          BUGS: ${{ needs.bugs.result }}
+        run: |
+          test "$CHANGES" = success
+          if [[ "$DOCS" == true ]]; then
+            test "$GITHUB_EVENT_NAME" = pull_request
+            test -z "$SHARDS"
+            test "$PLAN $LINUX $LAB $WORK $BUGS" = 'skipped skipped skipped skipped skipped'
+            exit 0
+          fi
+          test "$DOCS" = false
+          test "$PLAN $LINUX $LAB $WORK" = 'success success success success'
+          if [[ "$SHARDS" == '[]' ]]; then
+            test "$GITHUB_EVENT_NAME" = pull_request
+            test "$BUGS" = skipped
+          else
+            test -n "$SHARDS"
+            test "$BUGS" = success
+          fi
