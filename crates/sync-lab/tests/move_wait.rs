@@ -35,19 +35,12 @@ fn wait(what: &str, mut ready: impl FnMut() -> io::Result<bool>) -> io::Result<(
     Ok(())
 }
 
-fn run(held: bool, action: Action, change: Change) -> io::Result<()> {
-    let mut cloud = Library::new(227);
-    let films = cloud.folder(0, "Films");
-    let folder = cloud.folder(films, "inside");
-    let file = cloud.file(folder, "old", 1024);
-    let original = cloud.bytes(file)?;
-    let other = cloud.folder(0, "Other");
-    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), cloud)?;
-    lab.downloads = Some((2, Duration::from_secs(3600)));
-    let local = lab.local("films")?;
-    let sibling = lab.local("other")?;
-    let before = local.join("inside/old");
-    let after = local.join("inside/new");
+fn sync_pairs(
+    lab: &Lab,
+    films: u64,
+    other: u64,
+) -> io::Result<(std::path::PathBuf, std::path::PathBuf, String)> {
+    let (local, sibling) = (lab.local("films")?, lab.local("other")?);
     let daemon = lab.headless(&lab.cloud.token())?;
     let config = format!(
         "download_limit_kib = 1048576
@@ -73,6 +66,21 @@ fn run(held: bool, action: Action, change: Change) -> io::Result<()> {
         Ok(pairs.len() == 2 && pairs.iter().all(|p| p.state == Some(State::UpToDate)))
     })?;
     daemon.kill()?;
+    Ok((local, sibling, config))
+}
+
+fn run(held: bool, action: Action, change: Change) -> io::Result<()> {
+    let mut cloud = Library::new(227);
+    let films = cloud.folder(0, "Films");
+    let folder = cloud.folder(films, "inside");
+    let file = cloud.file(folder, "old", 1024);
+    let original = cloud.bytes(file)?;
+    let other = cloud.folder(0, "Other");
+    let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), cloud)?;
+    lab.downloads = Some((2, Duration::from_secs(3600)));
+    let (local, sibling, config) = sync_pairs(&lab, films, other)?;
+    let before = local.join("inside/old");
+    let after = local.join("inside/new");
     assert_eq!(fs::read(&before)?, original);
     let inode = before.metadata()?.ino();
     let gate = lab.profile().parent().unwrap().join("secrets.move");
@@ -309,39 +317,94 @@ fn verification_allows_stop_start_and_sibling_downloads() -> io::Result<()> {
 /// The command line ends the service. The next one has to know how the move went.
 #[test]
 fn ending_the_service_during_a_move_leaves_nothing_unresolved() -> io::Result<()> {
+    end_during_move(true)
+}
+
+#[test]
+fn ending_with_a_missing_reply_stays_stopped_and_warns() -> io::Result<()> {
+    end_during_move(false)
+}
+
+fn end_during_move(deliver: bool) -> io::Result<()> {
+    const PREFIX: u64 = 16 * 1024;
     let mut cloud = Library::new(418);
     let films = cloud.folder(0, "Films");
     let file = cloud.file(films, "old", 1024);
     let expected = cloud.bytes(file)?;
+    let other = cloud.folder(0, "Other");
     let mut lab = Lab::new(env!("CARGO_BIN_EXE_lab-daemon"), cloud)?;
-    lab.downloads = Some((2, Duration::from_millis(300)));
-    let local = lab.local("films")?;
-    let gate = lab.profile().parent().unwrap().join("secrets.move");
-    let current = |daemon: &sync_lab::Daemon| -> io::Result<bool> {
-        let folders = daemon.call(Command::Snapshot)?.folders;
-        Ok(folders.is_some_and(|f| f.pairs[0].state == Some(State::UpToDate)))
-    };
-    let daemon = lab.headless(&lab.cloud.token())?;
-    daemon.pair("films", &local, films)?;
-    wait("initial download", || current(&daemon))?;
-    daemon.kill()?;
+    lab.downloads = Some((2, Duration::from_secs(3600)));
+    let (local, sibling, _) = sync_pairs(&lab, films, other)?;
+    let gate = lab.profile().with_file_name("secrets.move");
     fs::write(&gate, local.join("old").metadata()?.ino().to_string())?;
+    fs::write(gate.with_extension("hold-reply"), [])?;
+    fs::write(gate.with_extension("release"), [])?;
     lab.cloud.library(|l| l.rename(file, "new"))?;
+    if !deliver {
+        lab.cloud.hold();
+        lab.cloud.library(|l| l.file(other, "partial", 4 * PREFIX));
+    }
     let daemon = lab.headless(&lab.cloud.token())?;
-    wait("submitted rename", || {
-        gate.with_extension("submitted").try_exists()
+    wait("native rename returned, reply withheld", || {
+        Ok(fs::read(gate.with_extension("moving")).is_ok_and(|v| v == b">."))
     })?;
-    thread::scope(|scope| -> io::Result<()> {
+    let prefix = || -> io::Result<bool> {
+        for entry in fs::read_dir(lab.profile())? {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "stage") {
+                return Ok(entry.metadata()?.len() == PREFIX);
+            }
+        }
+        Ok(false)
+    };
+    if !deliver {
+        wait("first block of the sibling download", prefix)?;
+    }
+    let started = Instant::now();
+    let ended = thread::scope(|scope| -> io::Result<_> {
         let end = scope.spawn(|| sync_client::call(&lab.profile(), Command::End));
-        thread::sleep(Duration::from_millis(200));
-        fs::write(gate.with_extension("release"), [])?;
-        assert!(end.join().unwrap()?.stopped);
-        Ok(())
+        wait("End waiting for the rename reply", || {
+            assert!(!end.is_finished(), "End abandoned a completed rename");
+            gate.with_extension("draining").try_exists()
+        })?;
+        let db = rusqlite::Connection::open(lab.profile().join("runtime.sqlite"))
+            .map_err(io::Error::other)?;
+        let stopped: bool = db
+            .query_row("SELECT stopped FROM runtime", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        assert!(stopped, "waiting before saving Stop");
+        if deliver {
+            fs::write(gate.with_extension("deliver"), [])?;
+        } else {
+            // The remaining blocks are available throughout the wait.
+            lab.cloud.release();
+        }
+        end.join().unwrap()
     })?;
-    let _ = daemon.kill();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "End took {elapsed:?}");
+    assert!(ended.stopped);
+    drop(daemon);
     let daemon = lab.headless(&lab.cloud.token())?;
+    let reopened = daemon.call(Command::Snapshot)?;
+    assert!(reopened.stopped);
+    if !deliver {
+        assert!(elapsed >= Duration::from_secs(1), "End took {elapsed:?}");
+        assert!(prefix()?, "the sibling kept downloading after Stop");
+        assert!(!sibling.join("partial").try_exists()?);
+        for snapshot in [ended, reopened] {
+            let warning = snapshot.warning.unwrap_or_default();
+            assert!(warning.contains(sync_client::MOVE_PENDING), "{warning}");
+        }
+        assert_eq!(fs::read(gate.with_extension("moving"))?, b">.");
+        assert_eq!(fs::read(local.join("new"))?, expected);
+        return Ok(());
+    }
     assert!(!daemon.call(Command::Start)?.stopped);
-    wait("the pair goes on after Start", || current(&daemon))?;
+    wait("the pair goes on after Start", || {
+        let pairs = daemon.call(Command::Snapshot)?.folders.unwrap().pairs;
+        Ok(pairs.len() == 2 && pairs.iter().all(|p| p.state == Some(State::UpToDate)))
+    })?;
     assert_eq!(fs::read(local.join("new"))?, expected);
     assert!(!local.join("old").try_exists()?);
     Ok(())

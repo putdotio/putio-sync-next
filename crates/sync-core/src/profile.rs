@@ -35,6 +35,7 @@ pub enum MoveEvent {
     BeforeCheck,
     Verifying,
     BeforeRename,
+    WaitingForReply,
     BeforeReverse,
     Returned,
 }
