@@ -101,8 +101,10 @@ A passing run cannot show that live put.io matches it.
 To check a new assertion, break the code it covers and confirm that it fails.
 Run `cargo test --frozen -p sync-lab --test crash -- --ignored --nocapture` to kill the daemon 2,000 times during updates. It takes about four minutes.
 
-On Linux, run `cargo test --frozen -p sync-lab --test drives -- --ignored --test-threads 1` to change the drive below a stopped daemon.
-It mounts images of ext4, Btrfs and XFS. Install `btrfs-progs`, `e2fsprogs` and `xfsprogs`, and allow `sudo` without a password for `chgrp`, `chmod`, `mount`, `umount` and `losetup`.
+The [Linux drives workflow](.github/workflows/linux-drives.yml) swaps ext4, Btrfs and XFS images under a stopped daemon.
+The [drive tests](crates/sync-lab/tests/drives.rs) use `sudo -n` to manage mounts, loop devices and file permissions.
+To reproduce them, use a disposable Linux runner already set up for those operations with `btrfs-progs`, `e2fsprogs` and `xfsprogs` installed.
+Run `cargo test --frozen -p sync-lab --test drives -- --ignored --test-threads 1`.
 
 ## Check downloads with a real account
 
