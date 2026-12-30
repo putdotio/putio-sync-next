@@ -14,7 +14,7 @@ const HUNT_SEED: &str = "218";
 const STEP: [&str; 2] = ["TEAR_CALL_TIMEOUT_MS", "30000"];
 const PLANS: &str = "plans";
 const DOWNLOADS: &str = "downloads";
-const USAGE: &str = "usage: cargo xtask lab check [NAME | --shard I/N] or lab test --shard I/N or lab <hunt [downloads] | replay [downloads] TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
+const USAGE: &str = "usage: cargo xtask lab check [NAME | [--since BASE] [--shard I/N]] or lab matrix [BASE] or lab test --shard I/N or lab <hunt [downloads] | replay [downloads] TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
 const REMEDY: &str =
     "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
 
@@ -252,11 +252,23 @@ fn hunt(options: &[String]) -> Result<ExitCode, String> {
 pub fn run(args: &[String]) -> ExitCode {
     let seed = UNIX_EPOCH.elapsed().map_or(1, |time| time.as_secs());
     let result = match args {
-        [command] if command == "check" => planted::check("", "1/1"),
+        [command] if command == "matrix" => planted::matrix(None),
+        [command, base] if command == "matrix" => planted::matrix(Some(base)),
+        [command] if command == "check" => planted::check("", None, None),
         [command, flag, shard] if command == "check" && flag == "--shard" => {
-            planted::check("", shard)
+            planted::check("", Some(shard), None)
         }
-        [command, only] if command == "check" => planted::check(only, "1/1"),
+        [command, flag, base] if command == "check" && flag == "--since" => {
+            planted::check("", None, Some(base))
+        }
+        [command, flag, base, part, shard]
+            if command == "check" && flag == "--since" && part == "--shard" =>
+        {
+            planted::check("", Some(shard), Some(base))
+        }
+        [command, only] if command == "check" && !only.starts_with("--") => {
+            planted::check(only, None, None)
+        }
         [command, flag, shard] if command == "test" && flag == "--shard" => test(shard),
         [command, rest @ ..] if command == "bench" => bench(rest),
         [command, rest @ ..] if command == "time" => time(rest),
