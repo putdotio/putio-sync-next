@@ -28,6 +28,8 @@ pub struct Status {
     pub message: Option<String>,
     pub signed_in: Option<bool>,
     pub user: Option<String>,
+    /// Shared KiB/s, unknown without a signed-in snapshot.
+    download_limit_kib: Option<u32>,
     /// `None` while nobody is signed in.
     pub folders: Option<Vec<Folder>>,
     pub problems: Option<u64>,
@@ -43,6 +45,9 @@ pub struct Folder {
     pub state: State,
     pub files: Option<Files>,
     downloading_bytes: Option<Bytes>,
+    /// None means this folder inherits the shared limit.
+    download_limit_kib: Option<u32>,
+    effective_download_limit_kib: u32,
     problems: u64,
 }
 
@@ -116,6 +121,7 @@ impl From<Off> for Status {
             message: Some(off.text()),
             signed_in: None,
             user: None,
+            download_limit_kib: None,
             folders: None,
             problems: None,
         }
@@ -129,8 +135,13 @@ impl From<Snapshot> for Status {
         }
         let signed_in = seen.account.is_some();
         let folders = seen.folders.filter(|_| signed_in);
-        let folders: Option<Vec<_>> =
-            folders.map(|all| all.pairs.into_iter().map(Folder::from).collect());
+        let shared = seen.download_limit_kib;
+        let folders: Option<Vec<_>> = folders.map(|all| {
+            all.pairs
+                .into_iter()
+                .map(|pair| Folder::new(pair, shared))
+                .collect()
+        });
         let warning = seen.warning;
         let whole = |text: String| text.lines().collect::<Vec<_>>().join(" ");
         let message = match &folders {
@@ -151,6 +162,7 @@ impl From<Snapshot> for Status {
             message,
             signed_in: Some(signed_in),
             user: seen.user.filter(|_| signed_in),
+            download_limit_kib: signed_in.then_some(shared),
             problems: folders.as_ref().map(|_| seen.problems),
             folders,
         }
@@ -183,12 +195,12 @@ impl Folder {
         ];
         self.files.is_none() && self.problems == 0 && !ends.contains(&self.state)
     }
-}
 
-impl From<Pair> for Folder {
-    fn from(pair: Pair) -> Self {
+    fn new(pair: Pair, shared: u32) -> Self {
         let downloads = pair.downloads.unwrap_or_default();
         Self {
+            download_limit_kib: pair.download_limit_kib,
+            effective_download_limit_kib: shared.min(pair.download_limit_kib.unwrap_or(shared)),
             state: match pair.state {
                 _ if pair.paused => State::Paused,
                 _ if pair.unavailable.is_some() => State::Unavailable,
