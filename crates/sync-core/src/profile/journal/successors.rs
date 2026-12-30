@@ -54,6 +54,12 @@ pub(super) fn held_place(op: &Operation, id: u64, catalog: &Catalog) -> bool {
     }
 }
 
+impl Operation {
+    pub(in crate::profile) fn holds_cancelled_name(&self, id: u64, catalog: &Catalog) -> bool {
+        !catalog.contains(self.mapping.id) && held_place(self, id, catalog)
+    }
+}
+
 /// What a listing says about the files that Sync knows.
 #[derive(Default)]
 pub(in crate::profile) struct Renewed {
@@ -143,11 +149,7 @@ impl Downloads {
         let (_, op) = current.or_else(|| {
             self.cancelled
                 .values()
-                .filter(|(_, op)| {
-                    op.content == version
-                        && !catalog.contains(op.mapping.id)
-                        && held_place(op, id, catalog)
-                })
+                .filter(|(_, op)| op.content == version && op.holds_cancelled_name(id, catalog))
                 .max_by_key(|(order, _)| *order)
         })?;
         Some(match op.outcome {

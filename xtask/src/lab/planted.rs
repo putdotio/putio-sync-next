@@ -712,6 +712,42 @@ const BUGS: &[Bug] = &[
         catch: Catch::Core("profile::tests::staging_never_replaces_an_existing_pending_edit"),
     },
     Bug {
+        breaks: WAIT,
+        name: "a cancellation interrupted by a crash never ends",
+        file: REMOVALS,
+        from: "unfit.cancelling.push(op);",
+        to: "",
+        catch: Catch::Core(
+            "profile::operation::removals::tests::renewed::a_crash_while_cancelling_a_started_download_still_cancels_it",
+        ),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "an interrupted cancellation blocks unrelated downloads",
+        file: REMOVALS,
+        from: "if !scheduled && !cleanup.is_empty() {",
+        to: "if !cleanup.is_empty() {",
+        catch: Catch::Test("downloads", "an_interrupted_cancellation_checks_only_its_stage_while_other_files_arrive"),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "an interrupted cancellation lets the same file download under a new ID",
+        file: REMOVALS,
+        from: " || op.holds_cancelled_name(id, catalog)",
+        to: "",
+        catch: Catch::Core(
+            "profile::operation::removals::tests::renewed::an_interrupted_cancellation_holds_its_successor_until_the_stage_is_checked",
+        ),
+    },
+    Bug {
+        breaks: WAIT,
+        name: "a cancellation check counts as a running download during a move",
+        file: DOWNLOADS,
+        from: "transfer: (!cancelling).then(",
+        to: "transfer: (!cancelling || missing == 0).then(",
+        catch: Catch::Test("downloads", "an_interrupted_cancellation_checks_only_its_stage_while_other_files_arrive"),
+    },
+    Bug {
         breaks: EDITED,
         name: "Sync looks at the settings only between two downloads",
         file: SERVICE,

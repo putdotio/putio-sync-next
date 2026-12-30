@@ -157,6 +157,166 @@ fn a_final_queued_cancellation_survives_a_directory_sync_error() -> io::Result<(
     Ok(())
 }
 
+fn interrupt_cancel(mut pair: Pair, request: &str) -> io::Result<Pair> {
+    let source = pair.source()?;
+    let crash = |at| match at {
+        Boundary::CleanupPending => Err(io::Error::other("crash")),
+        _ => Ok(()),
+    };
+    let cancelled = pair.profile.cancel(7, request, || Ok(source), crash);
+    assert_eq!(cancelled.unwrap_err().to_string(), "crash");
+    pair.reopen()
+}
+
+#[test]
+fn a_crash_while_cancelling_a_started_download_still_cancels_it() -> io::Result<()> {
+    let mut pair = Pair::new(&[OLD])?;
+    let request = pair.request(2)?;
+    let _ = pair.fetch_apart(&request, b"old")?;
+    let mut pair = interrupt_cancel(pair, &request)?;
+    let before = crate::folders::READS.get();
+    assert!(pair.survey()?.is_empty());
+    assert_eq!(crate::folders::READS.get(), before);
+    assert_eq!(
+        pair.profile.operation(7, &request)?.outcome,
+        Outcome::Cancelled
+    );
+    pair.restore(2)?;
+    assert_eq!(pair.catch_up(&[OLD])?, [2]);
+    assert_eq!(pair.found("")?, holds("a", b"old"));
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_cancellation_holds_its_successor_until_the_stage_is_checked() -> io::Result<()> {
+    for folders in [[90, 91], [92, 93]] {
+        for bytes in [OLD.2, NEW.2] {
+            let mut pair = Pair::new(&[])?;
+            pair.catalog = folder([90, 91], &[OLD])?;
+            let request = pair.request(2)?;
+            let fetched = pair.fetch_apart(&request, OLD.2)?;
+            pair.profile
+                .finish_fetch(fetched, SystemTime::now(), |_| Ok(()))?;
+            let mut pair = interrupt_cancel(pair, &request)?;
+            let successor = (3, "a", bytes);
+            pair.catalog = folder(folders, &[successor])?;
+            // The worker holds the lease but has not returned the stage reading yet.
+            let reading = pair.fetch_apart(&request, b"unused")?;
+            let survey = pair.survey_once()?;
+            assert!(survey.next.is_empty(), "{folders:?}: {survey:?}");
+            assert_eq!(survey.tally.unwrap().checking, 1);
+            pair.profile
+                .finish_fetch(reading, SystemTime::now(), |_| Ok(()))?;
+            assert!(pair.survey_once()?.again);
+            if bytes == OLD.2 {
+                assert!(pair.survey()?.is_empty());
+                assert!(!pair.local.join("Shows/Old/a").try_exists()?);
+                pair.restore(3)?;
+            }
+            assert_eq!(pair.catch_up(&[successor])?, [3]);
+            assert_eq!(pair.found("Shows/Old")?, holds("a", bytes));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_cancel_keeps_unverified_bytes_and_checks_complete_stages_off_thread()
+-> io::Result<()> {
+    use super::stages::State::{Allocated, Staged, Verified};
+    for state in [Allocated, Staged, Verified] {
+        for apart in [false, true] {
+            let (pair, request, stage) = Pair::stopped(state, apart)?;
+            let bytes = std::fs::read(&stage)?;
+            let mut pair = interrupt_cancel(pair, &request)?;
+            let before = crate::folders::READS.get();
+            let survey = pair.survey_apart()?;
+            assert!(
+                survey.next.is_empty() && survey.stuck.is_empty(),
+                "{survey:?}"
+            );
+            assert_eq!(crate::folders::READS.get(), before, "{state:?}, {apart}");
+            assert_eq!(
+                pair.profile.operation(7, &request)?.outcome,
+                Outcome::Cancelled
+            );
+            if apart || state == Allocated {
+                assert_eq!(std::fs::read(&stage)?, bytes);
+            } else {
+                assert!(!stage.try_exists()?);
+            }
+            assert!(!pair.local.join("a").try_exists()?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_cancel_reports_a_changed_stage_until_it_is_safe() -> io::Result<()> {
+    let (pair, request, stage) = Pair::stopped(super::stages::State::Verified, false)?;
+    let mut pair = interrupt_cancel(pair, &request)?;
+    let original = std::fs::read(&stage)?;
+    assert!(pair.survey_once()?.undoing);
+    let fetched = pair.fetch_apart(&request, b"unused")?;
+    // Invalidate the worker's evidence before the owner accepts it. A failed
+    // check goes through the scheduler's backoff instead of an immediate retry.
+    std::fs::write(&stage, b"mine here")?;
+    let checked = pair
+        .profile
+        .finish_fetch(fetched, SystemTime::now(), |_| Ok(()));
+    assert!(checked.is_err());
+    for _ in 0..2 {
+        let survey = pair.survey_apart()?;
+        assert_eq!(survey.stuck.len(), 1, "{survey:?}");
+        assert_eq!(survey.stuck[0].0, request);
+        assert!(survey.next.is_empty() && !survey.again);
+        assert!(matches!(
+            pair.profile.operation(7, &request)?.outcome,
+            Outcome::CleanupPending { .. }
+        ));
+        assert_eq!(std::fs::read(&stage)?, b"mine here");
+    }
+    std::fs::write(&stage, original)?;
+    assert!(pair.stuck()?.is_empty());
+    assert!(!stage.try_exists()?);
+    assert_eq!(
+        pair.profile.operation(7, &request)?.outcome,
+        Outcome::Cancelled
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_cancel_leaves_a_replacement_with_identical_bytes_alone() -> io::Result<()> {
+    use super::stages::State::{Allocated, Verified};
+    use std::fs;
+    for state in [Allocated, Verified] {
+        for apart in [false, true] {
+            let (pair, request, stage) = Pair::stopped(state, apart)?;
+            let mut pair = interrupt_cancel(pair, &request)?;
+            let original = stage.with_extension("original");
+            fs::rename(&stage, &original)?;
+            let bytes = fs::read(&original)?;
+            fs::write(&stage, &bytes)?;
+            let survey = pair.survey_once()?;
+            assert_eq!(survey.stuck.len(), 1, "{state:?}, {apart}: {survey:?}");
+            assert!(survey.next.is_empty() && !survey.again);
+            assert_eq!(fs::read(&stage)?, bytes);
+            assert_eq!(fs::read(&original)?, bytes);
+            fs::rename(&stage, stage.with_extension("other"))?;
+            fs::rename(original, &stage)?;
+            let mut pair = pair.reopen()?;
+            assert!(pair.stuck()?.is_empty());
+            assert_eq!(
+                pair.profile.operation(7, &request)?.outcome,
+                Outcome::Cancelled
+            );
+            assert_eq!(fs::read(stage.with_extension("other"))?, bytes);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn queued_cancellation_keeps_the_original_of_an_update() -> io::Result<()> {
     let mut pair = synced()?;

@@ -20,7 +20,7 @@ use sync_client::{ActivityFile, ActivityState, Problem, Reason};
 use sync_core::folders::{
     self, Tally, closed_folder, destination_was_missing, is_waiting, local_excess, root_was_missing,
 };
-use sync_core::profile::{Boundary, Fetched, Goal, Next, Profile, Source, Started};
+use sync_core::profile::{Boundary, Fetched, Goal, Next, Outcome, Profile, Source, Started};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::task::{Id, JoinError, JoinSet};
@@ -518,12 +518,23 @@ impl<W: Write> Write for Counted<'_, W> {
     }
 }
 
-pub(super) struct Worker {
+struct Transfer {
     // A durable request can resume after restart. A button belongs to one worker.
     cancel_token: Option<String>,
-    cancelling: Option<(u64, sync_client::Responder)>,
     received: Arc<AtomicU64>,
     total: u64,
+}
+
+impl Transfer {
+    fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed).min(self.total)
+    }
+}
+
+pub(super) struct Worker {
+    // Checking the private stage of a cancelled download uses a slot and a lease.
+    transfer: Option<Transfer>,
+    cancelling: Option<(u64, sync_client::Responder)>,
     pair: String,
     settings: folders::Pair,
     request: String,
@@ -677,7 +688,8 @@ impl Downloads {
                 .values_mut()
                 .find(|w| {
                     w.pair == name
-                        && w.cancel_token.as_deref() == Some(token)
+                        && w.transfer.as_ref().and_then(|t| t.cancel_token.as_deref())
+                            == Some(token)
                         && !*w.cancel.borrow()
                         && pair.connects(&w.settings)
                 })
@@ -754,6 +766,9 @@ impl Downloads {
         for (name, pair, _) in pairs.clone() {
             let Some(tally) = &pair.tally else { continue };
             for worker in self.running.values() {
+                let Some(transfer) = &worker.transfer else {
+                    continue;
+                };
                 if worker.pair != name
                     || !pair.connects(&worker.settings)
                     || *worker.cancel.borrow()
@@ -764,12 +779,12 @@ impl Downloads {
                     continue;
                 };
                 rows.push(ActivityFile {
-                    cancel: worker.cancel_token.clone(),
+                    cancel: transfer.cancel_token.clone(),
                     pair: name.to_owned(),
                     path: path.clone(),
                     state: ActivityState::Downloading {
-                        received: worker.received.load(Ordering::Relaxed).min(worker.total),
-                        total: worker.total,
+                        received: transfer.received(),
+                        total: transfer.total,
                     },
                 });
             }
@@ -831,9 +846,12 @@ impl Downloads {
         for worker in self.running.values() {
             if worker.pair == name && pair.connects(&worker.settings) && counts(&worker.file) {
                 waiting.remove(&Next::Resume(worker.request.clone()));
+                let Some(transfer) = &worker.transfer else {
+                    continue;
+                };
                 found.running += 1;
-                found.received += worker.received.load(Ordering::Relaxed).min(worker.total);
-                found.total += worker.total;
+                found.received += transfer.received();
+                found.total += transfer.total;
             }
         }
         let held = pair.held.iter().filter(|(next, _)| !self.runs(next));
@@ -1417,6 +1435,12 @@ impl Downloads {
         let begun = begin(profile, account, &name, &mut key, &source);
         pair.requested(&next, &key);
         let begun = match begun {
+            Ok(Some(Started::Settled(op)))
+                if matches!(op.outcome, Outcome::CleanupPending { .. }) =>
+            {
+                resurvey_after_cancel(pair);
+                return true;
+            }
             Ok(Some(Started::Settled(op))) => {
                 let stale = || pair.affected(op.mapping.id, self.hints.as_ref());
                 match publish(profile, account, &op.id, &source, stale, |_| Ok(())) {
@@ -1439,6 +1463,8 @@ impl Downloads {
                 let (cancel, cancelled) = watch::channel(false);
                 let (route, limits) = (route.clone(), profile.deadlines());
                 let paces = [self.pace.clone(), pair.pace.clone()];
+                let cancelling =
+                    matches!(fetch.operation().outcome, Outcome::CleanupPending { .. });
                 let request = fetch.operation().id.clone();
                 let file = fetch.operation().mapping.id;
                 let total = fetch.operation().version().size;
@@ -1482,12 +1508,14 @@ impl Downloads {
                 self.running.insert(
                     worker_id,
                     Worker {
-                        cancel_token: getrandom::u64()
-                            .ok()
-                            .map(|nonce| format!("running:{nonce}")),
+                        transfer: (!cancelling).then(|| Transfer {
+                            cancel_token: getrandom::u64()
+                                .ok()
+                                .map(|nonce| format!("running:{nonce}")),
+                            received,
+                            total,
+                        }),
                         cancelling: None,
-                        received,
-                        total,
                         settings: pair.settings.clone(),
                         pair: name,
                         request,
@@ -1591,6 +1619,12 @@ impl Downloads {
             return self.drop_orphans(profile, account);
         }
         let result = match (&finished, &pair.source) {
+            (Ok(op), _) if matches!(op.outcome, Outcome::CleanupPending { .. }) => {
+                // A recovery worker only checked the private file. The next
+                // survey rechecks it by name before finishing cancellation.
+                resurvey_after_cancel(pair);
+                return Ok(());
+            }
             (Ok(_), Some(source)) => {
                 let stale =
                     || !pair.current_plan() || pair.affected(worker.file, self.hints.as_ref());
@@ -2225,10 +2259,12 @@ fn a_cancelled_download_waits_until_the_next_survey() -> io::Result<()> {
         .workers
         .spawn_on(std::future::pending(), runtime.handle());
     let worker = Worker {
-        cancel_token: None,
+        transfer: Some(Transfer {
+            cancel_token: None,
+            received: Arc::default(),
+            total: 1,
+        }),
         cancelling: None,
-        received: Arc::default(),
-        total: 1,
         pair: "films".into(),
         settings: films(),
         request: "request".into(),
@@ -2420,10 +2456,12 @@ fn changing_the_limit_while_a_worker_stops_keeps_its_cancellation() -> io::Resul
         panic!("expected a fetch");
     };
     let worker = Worker {
-        cancel_token: None,
+        transfer: Some(Transfer {
+            cancel_token: None,
+            received: Arc::default(),
+            total: 0,
+        }),
         cancelling: None,
-        received: Arc::default(),
-        total: 0,
         pair: "films".into(),
         settings: pair.settings.clone(),
         request: fetch.operation().id.clone(),
@@ -3120,6 +3158,9 @@ pub(super) fn exercise_queued_download(
                     .running
                     .values()
                     .next()
+                    .unwrap()
+                    .transfer
+                    .as_ref()
                     .unwrap()
                     .cancel_token
                     .clone(),
