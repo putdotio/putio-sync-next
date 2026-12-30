@@ -369,30 +369,37 @@ pub(super) fn refused(root: &Path, error: io::Error) -> io::Result<()> {
     if refusal.stays { Ok(()) } else { exit(1) }
 }
 
-/// Whether the user stopped Sync. A command that reads or saves the stop owns the profile for a
-/// moment. Outlast it, unless a service already answers.
-fn stopped(
+/// Whether the user stopped Sync.
+fn stopped(root: &Path, pin: Option<ProfilePin>, wait: impl FnMut(Duration)) -> io::Result<bool> {
+    let saved = outlast(root, wait, || match pin {
+        Some(pin) => saved_stop_pinned(root, pin),
+        None => saved_stop(root),
+    });
+    match saved {
+        Err(error) if pin.is_some() || error.kind() == io::ErrorKind::ResourceBusy => Err(error),
+        result => Ok(result.is_ok_and(|saved| saved.stopped)),
+    }
+}
+
+/// Own the profile. A command that reads or saves the stop also owns it for a moment. Outlast it,
+/// unless a service already answers.
+pub(super) fn outlast<T>(
     root: &Path,
-    pin: Option<ProfilePin>,
     mut wait: impl FnMut(Duration),
-) -> io::Result<bool> {
+    mut own: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     for _ in 0..20 {
-        let saved = match pin {
-            Some(pin) => saved_stop_pinned(root, pin),
-            None => saved_stop(root),
-        };
-        match saved {
-            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
-                if UnixStream::connect(root.join(SOCKET)).is_ok() {
-                    return Err(error);
-                }
+        match own() {
+            Err(error)
+                if error.kind() == io::ErrorKind::ResourceBusy
+                    && UnixStream::connect(root.join(SOCKET)).is_err() =>
+            {
                 wait(Duration::from_millis(50));
             }
-            Err(error) if pin.is_some() => return Err(error),
-            result => return Ok(result.is_ok_and(|saved| saved.stopped)),
+            result => return result,
         }
     }
-    Ok(false)
+    own()
 }
 
 #[test]
