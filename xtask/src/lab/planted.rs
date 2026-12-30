@@ -989,6 +989,14 @@ const BUGS: &[Bug] = &[
         catch: Catch::Test("lifecycle", "an_unsaved_stop_ends_the_service_without_promising_a_restart_will_hold"),
     },
     Bug {
+        breaks: "a service starts while a command reads the saved stop",
+        name: "a starting service gives up on a briefly owned profile",
+        file: "crates/sync-daemon/src/service/background.rs",
+        from: "for _ in 0..20 {",
+        to: "for _ in 0..0 {",
+        catch: Catch::Test("lifecycle", "a_service_outlasts_a_command_that_reads_the_stop"),
+    },
+    Bug {
         breaks: STOPS,
         name: "Stop ends an older service before saving Stop",
         file: JOURNAL,
