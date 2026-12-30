@@ -107,6 +107,38 @@ fn suite_shard(position: usize, count: usize) -> usize {
     }
 }
 
+fn test_groups(files: &[String], index: usize, count: usize) -> Vec<Vec<&str>> {
+    let cargo = ["test", "--frozen", "--no-fail-fast", "-p", "sync-lab"];
+    let mut groups = [cargo.to_vec(), cargo.to_vec(), cargo.to_vec()];
+    if index == 0 {
+        groups[0].extend(["--lib", "--bins"]);
+    }
+    for (position, file) in files.iter().enumerate() {
+        if suite_shard(position, count) != index {
+            continue;
+        }
+        // Overlap suites that spend much of their time waiting. The last
+        // runner also has to build and test the previous daemon afterwards.
+        let group = match (count, index, file.as_str()) {
+            (4, 0, "live") | (4, 1, "door") => 1,
+            (4, 2, DOWNLOADS | "add") => 1,
+            (4, 2, "commands" | "events") => 2,
+            (4, 3, "autostart" | "crash" | "faults") => 1,
+            (4, 3, "large" | "progress" | "scan") => 2,
+            _ => 0,
+        };
+        groups[group].extend(["--test", file]);
+    }
+    // The live stand-ins mostly wait for throttled transfers.
+    if count == 4 && index == 0 && groups[1].len() > cargo.len() {
+        groups[1].extend(["--", "--test-threads", "10"]);
+    }
+    groups
+        .into_iter()
+        .filter(|group| group.len() > cargo.len())
+        .collect()
+}
+
 /// Run one part of the lab tests. The first part also runs the unit tests.
 fn test(shard: &str) -> Result<ExitCode, String> {
     let (index, count) = part(shard).ok_or(USAGE)?;
@@ -120,19 +152,22 @@ fn test(shard: &str) -> Result<ExitCode, String> {
         }
     }
     order_suites(&mut files);
-    let mut args = vec!["test", "--frozen", "--no-fail-fast", "-p", "sync-lab"];
-    if index == 0 {
-        args.extend(["--lib", "--bins"]);
-    }
-    for (position, file) in files.iter().enumerate() {
-        if suite_shard(position, count) == index {
-            args.extend(["--test", file]);
-        }
-    }
-    if args.len() == 5 {
+    let groups = test_groups(&files, index, count);
+    if groups.is_empty() {
         return Err(format!("There are only {} parts.", files.len()));
     }
-    Ok(ExitCode::from(u8::from(!super::run(&args))))
+    let passed = std::thread::scope(|scope| {
+        let jobs: Vec<_> = groups
+            .iter()
+            .map(|args| scope.spawn(|| super::run(args)))
+            .collect();
+        let mut passed = true;
+        for job in jobs {
+            passed &= job.join().unwrap();
+        }
+        passed
+    });
+    Ok(ExitCode::from(u8::from(!passed)))
 }
 
 fn code(status: ExitStatus) -> ExitCode {
@@ -285,7 +320,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{options, order_suites, part, suite_shard};
+    use super::{options, order_suites, part, suite_shard, test_groups};
 
     #[test]
     fn new_suites_keep_long_tests_on_separate_shards() {
@@ -297,6 +332,55 @@ mod tests {
         let shards = |count| std::array::from_fn(|i| suite_shard(i, count));
         assert_eq!(shards(4), [0, 1, 2, 3, 1, 2]);
         assert_eq!(shards(1), [0; 6]);
+    }
+
+    #[test]
+    fn only_the_live_stand_ins_get_extra_threads() {
+        let mut files = ["live", "door", "autostart", "downloads", "extra"].map(String::from);
+        order_suites(&mut files);
+        let groups = test_groups(&files, 0, 4);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[1][5..],
+            ["--test", "live", "--", "--test-threads", "10"]
+        );
+        assert_eq!(groups[0][5..], ["--lib", "--bins"]);
+        for index in 1..4 {
+            for group in test_groups(&files, index, 4) {
+                assert!(!group.contains(&"--"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_suite_runs_once_even_with_fewer_shards() {
+        let mut files =
+            ["door", "autostart", "a", "live", "downloads", "b", "scan"].map(String::from);
+        order_suites(&mut files);
+        for count in 1..=files.len() {
+            let mut found = Vec::new();
+            let mut units = Vec::new();
+            for index in 0..count {
+                let groups = test_groups(&files, index, count);
+                assert!(!groups.is_empty());
+                for args in groups {
+                    assert!(args.contains(&"--no-fail-fast"));
+                    assert_eq!(args.contains(&"--lib"), args.contains(&"--bins"));
+                    if args.contains(&"--lib") {
+                        units.push(index);
+                    }
+                    for pair in args.windows(2) {
+                        if pair[0] == "--test" {
+                            found.push(pair[1].to_owned());
+                        }
+                    }
+                }
+            }
+            order_suites(&mut found);
+            assert_eq!(found, files);
+            assert_eq!(units, [0]);
+        }
+        assert!(test_groups(&files, files.len(), files.len() + 1).is_empty());
     }
 
     #[test]
