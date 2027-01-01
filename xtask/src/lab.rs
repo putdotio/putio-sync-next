@@ -6,7 +6,7 @@ use std::process::{Command, ExitCode, ExitStatus};
 use std::time::UNIX_EPOCH;
 use std::{env, fs};
 
-const TEAR_MINIMUM: &str = "0.4.0";
+const TEAR_VERSION: &str = include_str!("../../.tear-version");
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
 const HUNT_SEED: &str = "218";
@@ -15,7 +15,11 @@ const STEP: [&str; 2] = ["TEAR_CALL_TIMEOUT_MS", "30000"];
 const PLANS: &str = "plans";
 const DOWNLOADS: &str = "downloads";
 const USAGE: &str = "usage: cargo xtask lab check [NAME | [--since BASE] [--shard I/N]] or lab matrix [BASE] or lab test --shard I/N or lab <hunt [downloads] | replay [downloads] TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
-const REMEDY: &str = "Install Tear from .github/workflows/verify.yml";
+const REMEDY: &str = "Install the Tear version pinned in .tear-version";
+
+fn tear_minimum() -> &'static str {
+    TEAR_VERSION.trim()
+}
 
 fn parse_version(output: &str) -> Option<[u64; 3]> {
     let mut parts = output.split_whitespace();
@@ -35,7 +39,7 @@ fn tear_supported(output: &str) -> bool {
     let Some(found) = parse_version(output.trim()) else {
         return false;
     };
-    let Some(minimum) = parse_version(&format!("tear {TEAR_MINIMUM}")) else {
+    let Some(minimum) = parse_version(&format!("tear {}", tear_minimum())) else {
         return false;
     };
     found >= minimum
@@ -51,7 +55,8 @@ fn tear() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{REMEDY} (minimum {TEAR_MINIMUM}, found {:?})",
+            "{REMEDY} (minimum {}, found {:?})",
+            tear_minimum(),
             found.trim()
         ))
     }
@@ -354,15 +359,36 @@ pub fn run(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{options, order_suites, part, suite_shard, tear_supported, test_groups};
+    use super::{
+        options, order_suites, parse_version, part, suite_shard, tear_minimum, tear_supported,
+        test_groups,
+    };
 
     #[test]
     fn tear_accepts_minimum_and_later_versions() {
-        assert!(tear_supported("tear 0.4.0"));
-        assert!(tear_supported("tear 0.4.1"));
-        assert!(tear_supported("tear 1.0.0"));
-        assert!(!tear_supported("tear 0.3.9"));
-        assert!(!tear_supported("other 0.4.1"));
+        let minimum = tear_minimum();
+        let [major, minor, patch] = parse_version(&format!("tear {minimum}"))
+            .expect(".tear-version must be MAJOR.MINOR.PATCH");
+        assert!(tear_supported(&format!("tear {minimum}")));
+        assert!(tear_supported(&format!(
+            "tear {major}.{minor}.{}",
+            patch + 1
+        )));
+        assert!(tear_supported(&format!("tear {major}.{}.0", minor + 1)));
+        assert!(tear_supported(&format!("tear {}.0.0", major + 1)));
+        let older = if patch > 0 {
+            Some(format!("tear {major}.{minor}.{}", patch - 1))
+        } else if minor > 0 {
+            Some(format!("tear {major}.{}.999", minor - 1))
+        } else if major > 0 {
+            Some(format!("tear {}.999.999", major - 1))
+        } else {
+            None
+        };
+        if let Some(older) = older {
+            assert!(!tear_supported(&older));
+        }
+        assert!(!tear_supported(&format!("other {minimum}")));
     }
 
     #[test]

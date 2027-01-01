@@ -9,39 +9,49 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 const TEMPLATE: &str = include_str!("../../../testing/environments/ubuntu.yaml");
-const LIMA_MINIMUM: (u64, u64) = (2, 3);
+const LIMA_VERSION: &str = include_str!("../../../.lima-version");
 
-fn lima_version(output: &str) -> Option<(u64, u64)> {
+fn parse_version(text: &str) -> Option<[u64; 3]> {
+    let mut version = text.split('.');
+    let parsed = [
+        version.next()?.parse().ok()?,
+        version.next()?.parse().ok()?,
+        version.next()?.parse().ok()?,
+    ];
+    version.next().is_none().then_some(parsed)
+}
+
+fn lima_minimum() -> [u64; 3] {
+    parse_version(LIMA_VERSION.trim()).expect(".lima-version must be MAJOR.MINOR.PATCH")
+}
+
+fn lima_version(output: &str) -> Option<[u64; 3]> {
     let mut parts = output.split_whitespace();
     if parts.next()? != "limactl" || parts.next()? != "version" {
         return None;
     }
-    let mut version = parts.next()?.split('.');
-    Some((version.next()?.parse().ok()?, version.next()?.parse().ok()?))
+    parse_version(parts.next()?)
 }
 
 fn lima_supported(output: &str) -> bool {
-    lima_version(output.trim()).is_some_and(|found| found >= LIMA_MINIMUM)
+    lima_version(output.trim()).is_some_and(|found| found >= lima_minimum())
 }
 
 fn require_lima() -> io::Result<()> {
+    let minimum = lima_minimum();
+    let minimum_text = format!("{}.{}.{}", minimum[0], minimum[1], minimum[2]);
     let output = Command::new("limactl")
         .arg("--version")
         .output()
         .map_err(|error| {
-            io::Error::other(format!(
-                "Lima {}.{} or newer required ({error})",
-                LIMA_MINIMUM.0, LIMA_MINIMUM.1
-            ))
+            io::Error::other(format!("Lima {minimum_text} or newer required ({error})"))
         })?;
     let found = String::from_utf8_lossy(&output.stdout);
     if output.status.success() && lima_supported(&found) {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "Lima {}.{} or newer required; found {:?}",
-            LIMA_MINIMUM.0,
-            LIMA_MINIMUM.1,
+            "Lima {minimum_text} or newer required; found {:?}",
             found.trim()
         )))
     }
@@ -214,11 +224,34 @@ mod tests {
 
     #[test]
     fn lima_version_accepts_minimum_and_later_versions() {
-        assert!(lima_supported("limactl version 2.3.0"));
-        assert!(lima_supported("limactl version 2.3.2"));
-        assert!(lima_supported("limactl version 2.4.0"));
-        assert!(lima_supported("limactl version 3.0.0"));
-        assert!(!lima_supported("limactl version 2.2.9"));
+        let [major, minor, patch] = lima_minimum();
+        assert!(lima_supported(&format!(
+            "limactl version {major}.{minor}.{patch}"
+        )));
+        assert!(lima_supported(&format!(
+            "limactl version {major}.{minor}.{}",
+            patch + 1
+        )));
+        assert!(lima_supported(&format!(
+            "limactl version {major}.{}.0",
+            minor + 1
+        )));
+        assert!(lima_supported(&format!(
+            "limactl version {}.0.0",
+            major + 1
+        )));
+        let older = if patch > 0 {
+            Some(format!("limactl version {major}.{minor}.{}", patch - 1))
+        } else if minor > 0 {
+            Some(format!("limactl version {major}.{}.999", minor - 1))
+        } else if major > 0 {
+            Some(format!("limactl version {}.999.999", major - 1))
+        } else {
+            None
+        };
+        if let Some(older) = older {
+            assert!(!lima_supported(&older));
+        }
         assert!(!lima_supported(""));
     }
 
