@@ -82,7 +82,7 @@ jobs:
             exit "${failed:-0}"
           '
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always()
+        if: github.ref == 'refs/heads/main'
         with:
           path: *cached
           key: *key

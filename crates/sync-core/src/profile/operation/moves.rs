@@ -142,7 +142,7 @@ impl Location {
         for entry in Dir::read_from(to)? {
             let entry = entry?;
             let local = entry.file_name().to_str().map_err(|_| stale())?;
-            if local == target && crate::filenames::key(local) == folded {
+            if crate::filenames::key(local) == folded {
                 return Ok(false);
             }
         }
@@ -959,4 +959,5 @@ impl Profile {
 }
 // Temporary probe.
 // Warm run 2.
+// Temporary probe.
 // Temporary probe.
