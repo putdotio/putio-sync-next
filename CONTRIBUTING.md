@@ -33,14 +33,25 @@ Changes to filenames, pipes or `xtask` also run the [Windows checks](.github/wor
 A push to `main` runs the quick checks only when their saved dependency builds can change.
 
 The [full checks](.github/workflows/full.yml) are manual and run everything, including every lab suite, the planted bugs, the work budget and the macOS, drive, login and vault checks.
-A release must call them with the exact commit it ships and need their result. Nothing else runs them, so start them yourself for a risky change:
-
-```sh
-gh workflow run full.yml --ref main -f revision="$(git rev-parse origin/main)"
-```
-
+A release must call them with the exact commit it ships and need their result. Nothing else starts them.
 Each slow workflow also takes a `revision` and can run alone.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
+
+## Run the full checks before a merge
+
+Before you merge a change to the code that scans, plans, moves, restores, downloads or deletes files, or to login, vault or drive handling, run the full checks on the head commit of the pull request and wait for them to pass.
+That code is in these paths:
+
+- `crates/sync-core/src/`, `crates/sync-daemon/src/`, `crates/sync-client/src/` and `crates/putio-sdk/src/`
+- `crates/putio-sync/src/autostart.rs` and `crates/putio-sync/src/service.rs`
+- `Cargo.lock` and `rust-toolchain.toml`, because they change what that code is built with
+
+```sh
+gh workflow run full.yml --ref main -f revision="$(gh pr view NUMBER --json headRefOid --jq .headRefOid)"
+```
+
+The run is named `Full checks of` and the commit. After a new push to the pull request, run them again.
+Changes only to docs, UI or CI do not need them.
 
 ## Verify sign-in offline
 
