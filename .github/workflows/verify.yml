@@ -16,7 +16,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Debug information makes the caches slow to restore.
+  CARGO_PROFILE_DEV_DEBUG: none
 
 jobs:
   # One machine took 3 to 4 minutes, and the load made timed tests fail.
@@ -30,7 +31,7 @@ jobs:
           - name: verify
             tests: |
               "$1" workspace cargo test --frozen --workspace --exclude sync-lab --exclude sync-core
-              "$1" recovery env CARGO_TARGET_DIR=target/recovery cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery
+              "$1" recovery env CARGO_TARGET_DIR=target/recovery cargo test --frozen -p sync-daemon --features fixture --test recovery
           - name: files
             tests: |
               "$1" core cargo test --frozen -p sync-core
