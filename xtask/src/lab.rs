@@ -6,7 +6,7 @@ use std::process::{Command, ExitCode, ExitStatus};
 use std::time::UNIX_EPOCH;
 use std::{env, fs};
 
-const TEAR: &str = "tear 0.4.0";
+const TEAR_MINIMUM: &str = "0.4.0";
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
 const HUNT_SEED: &str = "218";
@@ -15,8 +15,31 @@ const STEP: [&str; 2] = ["TEAR_CALL_TIMEOUT_MS", "30000"];
 const PLANS: &str = "plans";
 const DOWNLOADS: &str = "downloads";
 const USAGE: &str = "usage: cargo xtask lab check [NAME | [--since BASE] [--shard I/N]] or lab matrix [BASE] or lab test --shard I/N or lab <hunt [downloads] | replay [downloads] TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
-const REMEDY: &str =
-    "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
+const REMEDY: &str = "Install Tear from .github/workflows/verify.yml";
+
+fn parse_version(output: &str) -> Option<[u64; 3]> {
+    let mut parts = output.split_whitespace();
+    if parts.next()? != "tear" {
+        return None;
+    }
+    let mut version = parts.next()?.split('.');
+    let parsed = [
+        version.next()?.parse().ok()?,
+        version.next()?.parse().ok()?,
+        version.next()?.parse().ok()?,
+    ];
+    version.next().is_none().then_some(parsed)
+}
+
+fn tear_supported(output: &str) -> bool {
+    let Some(found) = parse_version(output.trim()) else {
+        return false;
+    };
+    let Some(minimum) = parse_version(&format!("tear {TEAR_MINIMUM}")) else {
+        return false;
+    };
+    found >= minimum
+}
 
 fn tear() -> Result<(), String> {
     let output = Command::new("tear")
@@ -24,9 +47,13 @@ fn tear() -> Result<(), String> {
         .output()
         .map_err(|error| format!("{REMEDY} ({error})"))?;
     let found = String::from_utf8_lossy(&output.stdout);
-    match found.trim() {
-        TEAR => Ok(()),
-        found => Err(format!("{REMEDY} (found {found:?})")),
+    if tear_supported(&found) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{REMEDY} (minimum {TEAR_MINIMUM}, found {:?})",
+            found.trim()
+        ))
     }
 }
 
@@ -327,7 +354,16 @@ pub fn run(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{options, order_suites, part, suite_shard, test_groups};
+    use super::{options, order_suites, part, suite_shard, tear_supported, test_groups};
+
+    #[test]
+    fn tear_accepts_minimum_and_later_versions() {
+        assert!(tear_supported("tear 0.4.0"));
+        assert!(tear_supported("tear 0.4.1"));
+        assert!(tear_supported("tear 1.0.0"));
+        assert!(!tear_supported("tear 0.3.9"));
+        assert!(!tear_supported("other 0.4.1"));
+    }
 
     #[test]
     fn new_suites_keep_long_tests_on_separate_shards() {

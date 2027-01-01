@@ -1,7 +1,7 @@
 # Replay a lost commit reply
 
 Run the [offline setup](../../CONTRIBUTING.md#verify-a-clean-checkout) first.
-Use a verified copy of [everystate 0.4.13](https://github.com/mattzcarey/everystate/releases/tag/v0.4.13).
+Use a verified copy of the pinned [everystate](../../.github/workflows/models.yml).
 The default workspace gate runs the
 [process tests](../../crates/sync-daemon/tests/recovery.rs) without an external model checker.
 

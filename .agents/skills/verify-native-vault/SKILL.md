@@ -20,7 +20,7 @@ The [local controls](https://github.com/putdotio/putio-sync-next/issues/20#issue
 
 ## Run
 
-Use [everystate 0.4.13](https://github.com/mattzcarey/everystate/releases/tag/v0.4.13) on `PATH`.
+Use the pinned [everystate](../../../.github/workflows/models.yml) on `PATH`.
 Check `everystate -version` and the release asset digest. From this skill's `model/` directory, run each control separately:
 
 ```sh

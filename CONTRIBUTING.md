@@ -154,7 +154,7 @@ YOUR_SECRET_COMMAND | cargo xtask lab live --change-files-on-this-account --clea
 
 ## Hunt for bugs
 
-Linux and macOS only. Install [Tear 0.4.0](https://github.com/anomalyco/tear/releases/tag/v0.4.0) first.
+Linux and macOS only. Install the [Tear pinned in verify.yml](./.github/workflows/verify.yml) first.
 A hunt runs generated edits, faults and restarts against the shipped daemon and a local put.io stand-in.
 
 ```sh
@@ -320,7 +320,8 @@ The [hosted job](.github/workflows/filenames.yml) opts into [stricter checks](xt
 
 ### Disposable Ubuntu
 
-The optional [Lima guest](testing/environments/ubuntu.yaml) needs Apple silicon, Lima 2.3 or later, network access for setup,
+The optional [Lima guest](testing/environments/ubuntu.yaml) needs Apple silicon, the Lima version checked by
+[the driver](crates/sync-testkit/src/ubuntu.rs), network access for setup,
 and 20 GiB free for the disk and image cache. Use a short, private temporary directory.
 
 ```sh

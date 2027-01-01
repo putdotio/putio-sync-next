@@ -9,9 +9,47 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 const TEMPLATE: &str = include_str!("../../../testing/environments/ubuntu.yaml");
+const LIMA_MINIMUM: (u64, u64) = (2, 3);
+
+fn lima_version(output: &str) -> Option<(u64, u64)> {
+    let mut parts = output.split_whitespace();
+    if parts.next()? != "limactl" || parts.next()? != "version" {
+        return None;
+    }
+    let mut version = parts.next()?.split('.');
+    Some((version.next()?.parse().ok()?, version.next()?.parse().ok()?))
+}
+
+fn lima_supported(output: &str) -> bool {
+    lima_version(output.trim()).is_some_and(|found| found >= LIMA_MINIMUM)
+}
+
+fn require_lima() -> io::Result<()> {
+    let output = Command::new("limactl")
+        .arg("--version")
+        .output()
+        .map_err(|error| {
+            io::Error::other(format!(
+                "Lima {}.{} or newer required ({error})",
+                LIMA_MINIMUM.0, LIMA_MINIMUM.1
+            ))
+        })?;
+    let found = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() && lima_supported(&found) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "Lima {}.{} or newer required; found {:?}",
+            LIMA_MINIMUM.0,
+            LIMA_MINIMUM.1,
+            found.trim()
+        )))
+    }
+}
 
 pub fn run() -> io::Result<()> {
     crate::api::reject_ambient_auth()?;
+    require_lima()?;
     if !crate::runner::checkout_root() {
         return Err(io::Error::other(crate::runner::ROOT_REMEDY));
     }
@@ -173,6 +211,16 @@ mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn lima_version_accepts_minimum_and_later_versions() {
+        assert!(lima_supported("limactl version 2.3.0"));
+        assert!(lima_supported("limactl version 2.3.2"));
+        assert!(lima_supported("limactl version 2.4.0"));
+        assert!(lima_supported("limactl version 3.0.0"));
+        assert!(!lima_supported("limactl version 2.2.9"));
+        assert!(!lima_supported(""));
+    }
 
     #[test]
     fn owner_loss_between_steps_allows_only_cleanup() -> io::Result<()> {

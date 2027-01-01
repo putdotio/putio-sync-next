@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install everystate 0.4.13
+      - name: Install everystate
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSLO https://github.com/mattzcarey/everystate/releases/download/v0.4.13/everystate-linux-x64.tar.gz
