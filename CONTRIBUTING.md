@@ -45,6 +45,7 @@ That code is in these paths:
 - `crates/sync-core/src/`, `crates/sync-daemon/src/`, `crates/sync-client/src/` and `crates/putio-sdk/src/`
 - `crates/putio-sync/src/autostart.rs` and `crates/putio-sync/src/service.rs`
 - `Cargo.lock`, `rust-toolchain.toml` and any `Cargo.toml`, because they change how that code is built
+- `crates/sync-testkit/`, `xtask/`, `.cargo/config.toml`, `crates/putio-sync/examples/fixture-client.rs`, `crates/putio-sync/src/settings.rs`, `crates/sync-daemon/tests/named_pipe.rs` and `crates/sync-core/tests/filenames.rs`, because the Windows checks run only in the full checks
 
 ```sh
 gh workflow run full.yml --ref main -f revision="$(gh pr view NUMBER --json headRefOid --jq .headRefOid)"
