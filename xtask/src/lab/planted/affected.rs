@@ -87,7 +87,7 @@ fn select(files: &[&str], old: Option<&str>) -> Vec<&'static Bug> {
         ) || file.starts_with(".agents/")
             || file.starts_with("testing/environments/rune/")
             || file.starts_with("testing/recovery/")
-            || (file.starts_with(".github/workflows/") && file != ".github/workflows/verify.yml")
+            || (file.starts_with(".github/workflows/") && file != ".github/workflows/full.yml")
             || file.starts_with("crates/sync-lab/src/bin/lab-bench/")
         {
             continue;

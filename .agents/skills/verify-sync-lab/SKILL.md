@@ -36,7 +36,7 @@ Run `time` on a quiet machine. Compare with the merge base if your branch is beh
 
 Before you merge a change to scanning or planning, hunt with 5,000 runs on Linux.
 Its file names differ from macOS in letter case and Unicode form.
-CI runs everything except the hunt and the timing, on Linux. Run the first two rows on macOS yourself.
+The manual [full checks](../../../.github/workflows/full.yml) run everything except the hunt and the timing, on Linux; they must pass on the exact commit before anything ships, and a future release workflow must call them itself. Pull requests run only the quick lab suites. Starting the full checks earlier is optional and is not a merge rule. Run the first two rows on macOS yourself.
 
 ## Red
 

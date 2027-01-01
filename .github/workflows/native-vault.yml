@@ -1,68 +1,38 @@
 name: Native vault
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: &manual
     inputs:
       revision:
-        description: Full commit SHA on main
+        description: Full commit SHA to test
         required: true
         type: string
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths: &inputs
-      - .github/workflows/native-vault.yml
-      - crates/sync-daemon/src/lib.rs
-      - crates/sync-daemon/src/service/auth/**
-      - '!crates/sync-daemon/src/service/auth/tests/terminal.rs'
-      - crates/sync-core/src/profile/operation/upload.rs
-      - crates/sync-core/src/profile/operation/upload/**
-      - crates/putio-sdk/src/tus.rs
-      - crates/sync-daemon/Cargo.toml
-      - crates/putio-sdk/src/auth.rs
-      - Cargo.lock
-      - Cargo.toml
-      - rust-toolchain.toml
-  push:
-    branches: [main]
-    paths: *inputs
+  workflow_call: *manual
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   vault:
-    if: >-
-      github.repository == 'putdotio/putio-sync-next' &&
-      (github.event_name == 'push' ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-       github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event.pull_request.draft && fromJSON('["ubuntu-24.04"]') || fromJSON('["macos-26", "ubuntu-24.04"]') }}
+        os: [macos-26, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
-      REVISION: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+      REVISION: ${{ inputs.revision }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.REVISION }}
-          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
           persist-credentials: false
       - name: Verify the tested commit
         run: |
           test "$(git rev-parse HEAD)" = "$REVISION"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            git merge-base --is-ancestor "$REVISION" "$GITHUB_SHA"
-          fi
           echo "Native vault revision: $REVISION"
       - name: Install Secret Service
         if: runner.os == 'Linux'
@@ -85,7 +55,7 @@ jobs:
           rustup toolchain install --no-self-update
           cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: runner.os == 'macOS' && github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry/index

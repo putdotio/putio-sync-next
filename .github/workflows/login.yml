@@ -1,40 +1,13 @@
 name: Start at login
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: &manual
     inputs:
       revision:
         description: Full commit SHA to test
         required: true
         type: string
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths: &inputs
-      - .github/workflows/login.yml
-      - Cargo.lock
-      - Cargo.toml
-      - rust-toolchain.toml
-      - crates/putio-sync/**
-      - crates/sync-client/**
-      - crates/sync-core/src/profile.rs
-      - crates/sync-core/src/profile/journal.rs
-      - crates/sync-daemon/Cargo.toml
-      - crates/sync-daemon/src/*.rs
-      - crates/sync-daemon/src/service/auth/mod.rs
-      - crates/sync-daemon/src/service/auth/state.rs
-      - crates/sync-daemon/src/service/auth/vault.rs
-      - crates/sync-daemon/src/service/auth/vault/linux.rs
-      - crates/sync-daemon/src/service/auth/vault/mark.rs
-      - crates/sync-daemon/src/service/background.rs
-      - crates/sync-lab/Cargo.toml
-      - crates/sync-lab/src/*.rs
-      - crates/sync-lab/src/bin/lab-cli.rs
-      - crates/sync-lab/src/bin/lab-daemon.rs
-      - crates/sync-lab/tests/login.rs
-      - crates/sync-lab/tests/lifecycle.rs
-  push:
-    branches: [main]
-    paths: *inputs
+  workflow_call: *manual
 
 permissions:
   contents: read
@@ -45,28 +18,18 @@ env:
 jobs:
   login:
     name: login (${{ matrix.system == 'linux' && format('linux {0}', matrix.linger) || 'macos' }})
-    if: >-
-      github.repository == 'putdotio/putio-sync-next' &&
-      (github.event_name == 'push' ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-       github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
-        # The macOS runner is shared, so it skips drafts.
-        system: ${{ fromJSON(github.event.pull_request.draft && '["linux"]' || '["macos", "linux"]') }}
+        system: [macos, linux]
         linger: [disable, enable]
         exclude:
           - system: macos
             linger: disable
     runs-on: ${{ matrix.system == 'linux' && 'ubuntu-24.04' || 'macos-26' }}
-    # Each runner is new and used once, so runs share nothing.
-    concurrency:
-      group: ${{ github.workflow }}-${{ matrix.system }}-${{ matrix.linger }}-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
     timeout-minutes: 20
     env:
-      REVISION: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+      REVISION: ${{ inputs.revision }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

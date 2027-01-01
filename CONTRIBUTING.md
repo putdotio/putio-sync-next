@@ -27,11 +27,20 @@ Diagnostics go to stderr. Exit codes: `0` passed, `1` failed, `2` invalid argume
 They report `blocked` and exit `3` when a prerequisite or bundle blocks execution.
 If Cargo fails before xtask starts, check the linker and repeat locked setup.
 
-[CI](.github/workflows/verify.yml) checks the whole merge diff. A pull request that only edits the root README, this guide or Markdown under `.agents/` gets a whitespace check.
-For other changes CI runs both commands with an [empty home and only loopback networking](testing/environments/ci.sh).
-It splits the lab tests from `verify` with `--without-lab` and runs them in parts with `cargo xtask lab test --shard 1/4`.
-A push to `main` builds the Linux job from nothing. Other jobs, and pull requests, start from saved dependency builds.
-The Mac jobs skip draft pull requests. Mark a pull request ready when its Linux jobs pass.
+A pull request runs the [quick checks](.github/workflows/verify.yml) with an [empty home and only loopback networking](testing/environments/ci.sh).
+The `quick verify` job runs `verify --lint`, the recovery tests and every other test outside `sync-core` and `sync-lab`. The `quick files` job runs `sync-core` and the lab suites named in the workflow. The `verify` check waits for both. The SDK package, first launch and shared settings checks run only in the full checks.
+Changes to filenames, pipes or `xtask` also need the [Windows checks](.github/workflows/filenames.yml); they run in the full checks, not on a pull request.
+A push to `main` runs the quick checks only when their saved dependency builds can change.
+
+The [full checks](.github/workflows/full.yml) are manual and run everything, including every lab suite, the planted bugs, the work budget and the Windows, macOS, drive, login and vault checks.
+They must pass on the exact commit before anything ships. A release workflow must call `full.yml` itself with that commit and need its result; nothing else starts them, and the repository has no release workflow yet.
+Anyone may start them earlier for a risky change, or run one slow workflow alone with a `revision`:
+
+```sh
+gh workflow run full.yml --ref main -f revision="$(gh pr view NUMBER --json headRefOid --jq .headRefOid)"
+```
+
+The run is named `Full checks of` and the commit. Starting it is optional and is not a merge rule.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
 
 ## Verify sign-in offline
@@ -179,11 +188,11 @@ cargo xtask lab check
 ```
 
 It plants each [known bug](xtask/src/lab/planted.rs) in a scratch copy. The named check must fail, and must pass without the bug.
-Add part of a name to try one bug. To repeat a [full-run job on main](.github/workflows/verify.yml) on Linux, pass the fraction from its name: `bugs (1/12)` takes `--shard 1/12`.
+Add part of a name to try one bug. To repeat a [full-run job](.github/workflows/full.yml) on Linux, pass the fraction from its name: `bugs (1/12)` takes `--shard 1/12`.
 Exit `1` means a bug got through, or a check failed without a bug. Exit `3` means it could not run, or a bug no longer fits the sources.
 When you add a promise or a check, add a bug that breaks it.
 
-For a pull request, use the tested merge checkout and its first parent as the base. Include the entire change, not just the last commit. Stage new files first.
+To check only a change, use its merge checkout and the first parent as the base. Include the entire change, not just the last commit. Stage new files first.
 
 ```sh
 cargo xtask lab matrix HEAD^1
@@ -192,10 +201,8 @@ cargo xtask lab check --since HEAD^1
 
 `matrix` prints each shard name and whether it needs Tear. Append `--shard I/N` to the second command to repeat one part.
 The [selector](xtask/src/lab/planted/affected.rs) checks changes to bug definitions, files they break and suites that catch them. Changes to the hunt host select both hunts. Shared inputs such as the lockfile or the lab runner require the full list.
-This selection can miss indirect effects. The workspace tests, offline lab and work budget still run on code changes.
-
-On `main`, Verify checks every bug. An active run finishes and the newest queued push replaces older pending pushes.
-Whoever merges follows Verify through the final `verify` job. If a queue replacement intervenes, follow the newer run and confirm it includes the merge. Investigate a failure or missing result on [#218](https://github.com/putdotio/putio-sync-next/issues/218). Use **Run workflow** on `main` to recover a missing full run. A skipped, cancelled or missing run cannot qualify a release. The exact candidate needs a passing full run.
+This selection can miss indirect effects. CI checks planted bugs only in the [full checks](.github/workflows/full.yml), which check every bug.
+Investigate a failure or missing result on [#218](https://github.com/putdotio/putio-sync-next/issues/218). A skipped, cancelled or missing run cannot qualify a release.
 
 ## Count the work
 

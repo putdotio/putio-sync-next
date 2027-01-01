@@ -153,9 +153,12 @@ fn main() -> ExitCode {
         Some("lab") => return lab::run(&args[1..]),
         Some("scenario" | "replay") => return scenario::run(&args),
         Some(command @ ("doctor" | "verify"))
-            if args[1..]
-                .iter()
-                .all(|arg| matches!(arg.as_str(), "--json" | "--offline" | "--without-lab")) =>
+            if args[1..].iter().all(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--json" | "--offline" | "--lint" | "--without-lab"
+                )
+            }) =>
         {
             command == "verify"
         }
@@ -163,7 +166,7 @@ fn main() -> ExitCode {
             report(
                 "usage",
                 "usage",
-                "cargo xtask <doctor|verify [--without-lab]|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--release] [--seed N] [--samples 2..50] or lab <check|test|hunt|replay TOKEN|live> on Linux or macOS, or lab <bench|time REVISION> on x86-64 Linux",
+                "cargo xtask <doctor|verify [--lint | --without-lab]|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--release] [--seed N] [--samples 2..50] or lab <check|test|hunt|replay TOKEN|live> on Linux or macOS, or lab <bench|time REVISION> on x86-64 Linux",
             );
             return ExitCode::from(2);
         }
@@ -256,6 +259,9 @@ fn main() -> ExitCode {
             ]),
             "Fix Cargo, compiler and Clippy diagnostics.",
         );
+        if args.iter().any(|arg| arg == "--lint") {
+            return ExitCode::from(u8::from(!passed));
+        }
         let mut tests = vec!["test", "--frozen", "--workspace"];
         if args.iter().any(|arg| arg == "--without-lab") {
             tests.extend(["--exclude", "sync-lab"]);

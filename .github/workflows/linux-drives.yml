@@ -1,41 +1,16 @@
 name: Linux drives
 
 on:
-  pull_request:
-    paths: &inputs
-      - .github/workflows/linux-drives.yml
-      - .cargo/config.toml
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - crates/putio-sdk/Cargo.toml
-      - crates/putio-sdk/src/**
-      - crates/sync-client/Cargo.toml
-      - crates/sync-client/src/**
-      - crates/sync-core/Cargo.toml
-      - crates/sync-core/src/**
-      - crates/sync-daemon/Cargo.toml
-      - crates/sync-daemon/src/**
-      - '!crates/sync-daemon/src/service/auth/media/tests.rs'
-      - '!crates/sync-daemon/src/service/auth/media/tests/**'
-      - crates/sync-lab/Cargo.toml
-      - crates/sync-lab/src/bin/lab-daemon.rs
-      - crates/sync-lab/src/cloud.rs
-      - crates/sync-lab/src/host.rs
-      - crates/sync-lab/src/lib.rs
-      - crates/sync-lab/src/library.rs
-      - crates/sync-lab/src/meter.rs
-      - crates/sync-lab/tests/drives.rs
-  push:
-    branches: [main]
-    paths: *inputs
+  workflow_dispatch: &manual
+    inputs:
+      revision:
+        description: Full commit SHA to test
+        required: true
+        type: string
+  workflow_call: *manual
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -47,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision }}
           persist-credentials: false
       - name: Install pinned Rust, file system tools and locked dependencies
         run: |

@@ -17,7 +17,7 @@
       "semanticCommitType": "ci"
     },
     {
-      "description": "Keep open digest branches on the shared weekly schedule. Each new commit runs every check.",
+      "description": "Keep open digest branches on the shared weekly schedule. Each new commit runs the quick checks.",
       "matchUpdateTypes": ["digest"],
       "updateNotScheduled": false
     },
