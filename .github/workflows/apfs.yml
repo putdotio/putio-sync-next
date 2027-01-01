@@ -59,7 +59,7 @@ concurrency:
 jobs:
   apfs:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ${{ vars.CI_RUNNER_MACOS || 'zci-macos' }}
+    runs-on: macos-26
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only

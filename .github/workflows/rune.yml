@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event.pull_request.draft && fromJSON('["windows-2025"]') || fromJSON(format('["{0}", "windows-2025"]', vars.CI_RUNNER_MACOS || 'zci-macos')) }}
+        os: ${{ github.event.pull_request.draft && fromJSON('["windows-2025"]') || fromJSON('["macos-26", "windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
