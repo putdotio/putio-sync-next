@@ -320,10 +320,9 @@ The [hosted job](.github/workflows/filenames.yml) opts into [stricter checks](xt
 
 ### Disposable Ubuntu
 
-The optional [Lima guest](testing/environments/ubuntu.yaml) needs Apple silicon, the Lima minimum in
-[.lima-version](./.lima-version) checked by [the driver](crates/sync-testkit/src/ubuntu.rs),
-network access for setup, and 20 GiB free for the disk and image cache. Use a short,
-private temporary directory.
+The optional [Lima guest](testing/environments/ubuntu.yaml) needs Apple silicon, the
+`minimumLimaVersion` in [its template](testing/environments/ubuntu.yaml), network access for
+setup, and 20 GiB free for the disk and image cache. Use a short, private temporary directory.
 
 ```sh
 scratch="$(mktemp -d /tmp/sync.XXXXXX)"

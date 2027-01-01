@@ -17,48 +17,17 @@ const DOWNLOADS: &str = "downloads";
 const USAGE: &str = "usage: cargo xtask lab check [NAME | [--since BASE] [--shard I/N]] or lab matrix [BASE] or lab test --shard I/N or lab <hunt [downloads] | replay [downloads] TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
 const REMEDY: &str = "Install the Tear version pinned in .tear-version";
 
-fn tear_minimum() -> &'static str {
-    TEAR_VERSION.trim()
-}
-
-fn parse_version(output: &str) -> Option<[u64; 3]> {
-    let mut parts = output.split_whitespace();
-    if parts.next()? != "tear" {
-        return None;
-    }
-    let mut version = parts.next()?.split('.');
-    let parsed = [
-        version.next()?.parse().ok()?,
-        version.next()?.parse().ok()?,
-        version.next()?.parse().ok()?,
-    ];
-    version.next().is_none().then_some(parsed)
-}
-
-fn tear_supported(output: &str) -> bool {
-    let Some(found) = parse_version(output.trim()) else {
-        return false;
-    };
-    let Some(minimum) = parse_version(&format!("tear {}", tear_minimum())) else {
-        return false;
-    };
-    found >= minimum
-}
-
 fn tear() -> Result<(), String> {
     let output = Command::new("tear")
         .arg("--version")
         .output()
         .map_err(|error| format!("{REMEDY} ({error})"))?;
     let found = String::from_utf8_lossy(&output.stdout);
-    if tear_supported(&found) {
+    let expected = format!("tear {}", TEAR_VERSION.trim());
+    if found.trim() == expected {
         Ok(())
     } else {
-        Err(format!(
-            "{REMEDY} (minimum {}, found {:?})",
-            tear_minimum(),
-            found.trim()
-        ))
+        Err(format!("{REMEDY} (expected {expected}, found {found:?})"))
     }
 }
 
@@ -359,37 +328,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        options, order_suites, parse_version, part, suite_shard, tear_minimum, tear_supported,
-        test_groups,
-    };
-
-    #[test]
-    fn tear_accepts_minimum_and_later_versions() {
-        let minimum = tear_minimum();
-        let [major, minor, patch] = parse_version(&format!("tear {minimum}"))
-            .expect(".tear-version must be MAJOR.MINOR.PATCH");
-        assert!(tear_supported(&format!("tear {minimum}")));
-        assert!(tear_supported(&format!(
-            "tear {major}.{minor}.{}",
-            patch + 1
-        )));
-        assert!(tear_supported(&format!("tear {major}.{}.0", minor + 1)));
-        assert!(tear_supported(&format!("tear {}.0.0", major + 1)));
-        let older = if patch > 0 {
-            Some(format!("tear {major}.{minor}.{}", patch - 1))
-        } else if minor > 0 {
-            Some(format!("tear {major}.{}.999", minor - 1))
-        } else if major > 0 {
-            Some(format!("tear {}.999.999", major - 1))
-        } else {
-            None
-        };
-        if let Some(older) = older {
-            assert!(!tear_supported(&older));
-        }
-        assert!(!tear_supported(&format!("other {minimum}")));
-    }
+    use super::{options, order_suites, part, suite_shard, test_groups};
 
     #[test]
     fn new_suites_keep_long_tests_on_separate_shards() {

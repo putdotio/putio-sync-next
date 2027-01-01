@@ -9,57 +9,9 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 const TEMPLATE: &str = include_str!("../../../testing/environments/ubuntu.yaml");
-const LIMA_VERSION: &str = include_str!("../../../.lima-version");
-
-fn parse_version(text: &str) -> Option<[u64; 3]> {
-    let mut version = text.split('.');
-    let parsed = [
-        version.next()?.parse().ok()?,
-        version.next()?.parse().ok()?,
-        version.next()?.parse().ok()?,
-    ];
-    version.next().is_none().then_some(parsed)
-}
-
-fn lima_minimum() -> [u64; 3] {
-    parse_version(LIMA_VERSION.trim()).expect(".lima-version must be MAJOR.MINOR.PATCH")
-}
-
-fn lima_version(output: &str) -> Option<[u64; 3]> {
-    let mut parts = output.split_whitespace();
-    if parts.next()? != "limactl" || parts.next()? != "version" {
-        return None;
-    }
-    parse_version(parts.next()?)
-}
-
-fn lima_supported(output: &str) -> bool {
-    lima_version(output.trim()).is_some_and(|found| found >= lima_minimum())
-}
-
-fn require_lima() -> io::Result<()> {
-    let minimum = lima_minimum();
-    let minimum_text = format!("{}.{}.{}", minimum[0], minimum[1], minimum[2]);
-    let output = Command::new("limactl")
-        .arg("--version")
-        .output()
-        .map_err(|error| {
-            io::Error::other(format!("Lima {minimum_text} or newer required ({error})"))
-        })?;
-    let found = String::from_utf8_lossy(&output.stdout);
-    if output.status.success() && lima_supported(&found) {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "Lima {minimum_text} or newer required; found {:?}",
-            found.trim()
-        )))
-    }
-}
 
 pub fn run() -> io::Result<()> {
     crate::api::reject_ambient_auth()?;
-    require_lima()?;
     if !crate::runner::checkout_root() {
         return Err(io::Error::other(crate::runner::ROOT_REMEDY));
     }
@@ -221,39 +173,6 @@ mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-
-    #[test]
-    fn lima_version_accepts_minimum_and_later_versions() {
-        let [major, minor, patch] = lima_minimum();
-        assert!(lima_supported(&format!(
-            "limactl version {major}.{minor}.{patch}"
-        )));
-        assert!(lima_supported(&format!(
-            "limactl version {major}.{minor}.{}",
-            patch + 1
-        )));
-        assert!(lima_supported(&format!(
-            "limactl version {major}.{}.0",
-            minor + 1
-        )));
-        assert!(lima_supported(&format!(
-            "limactl version {}.0.0",
-            major + 1
-        )));
-        let older = if patch > 0 {
-            Some(format!("limactl version {major}.{minor}.{}", patch - 1))
-        } else if minor > 0 {
-            Some(format!("limactl version {major}.{}.999", minor - 1))
-        } else if major > 0 {
-            Some(format!("limactl version {}.999.999", major - 1))
-        } else {
-            None
-        };
-        if let Some(older) = older {
-            assert!(!lima_supported(&older));
-        }
-        assert!(!lima_supported(""));
-    }
 
     #[test]
     fn owner_loss_between_steps_allows_only_cleanup() -> io::Result<()> {

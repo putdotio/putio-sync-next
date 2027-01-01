@@ -1,3 +1,4 @@
+minimumLimaVersion: 2.3.0
 vmType: vz
 arch: aarch64
 plain: true
