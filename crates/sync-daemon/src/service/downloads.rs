@@ -3371,3 +3371,4 @@ pub(super) fn exercise_move(
     assert_eq!(std::fs::read(new)?, b"one");
     Ok(())
 }
+// Warm run.
