@@ -133,20 +133,20 @@ jobs:
         run: bash testing/environments/ci.sh 'cargo xtask lab test --shard ${{ matrix.shard }}'
       - name: Check out the earlier daemon that can reject Stop and keep running
         id: earlier
-        if: matrix.shard == '4/4'
+        if: matrix.shard == '3/4'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: 139e3d15fc51a0e784a7755984a27aea5647238b
           path: previous
           persist-credentials: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.shard == '4/4'
+        if: matrix.shard == '3/4'
         id: previous
         with:
           path: ${{ runner.temp }}/previous
           key: previous-${{ steps.earlier.outputs.commit }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Fill a small drive
-        if: matrix.shard == '4/4'
+        if: matrix.shard == '3/4'
         env:
           SYNC_LAB_SMALL_DRIVE: ${{ runner.temp }}/small
           SYNC_LAB_PREVIOUS_DAEMON: ${{ runner.temp }}/previous/debug/lab-daemon
@@ -159,7 +159,7 @@ jobs:
           sudo mount -t tmpfs -o size=4m,mode=777 tmpfs "$SYNC_LAB_SMALL_DRIVE"
           cargo test --frozen -p sync-lab --test commands --test downloads --test edits --test lifecycle --test move_status -- --ignored --test-threads 1
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.ref == 'refs/heads/main' && matrix.shard == '4/4' && steps.previous.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.shard == '3/4' && steps.previous.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/previous
           key: ${{ steps.previous.outputs.cache-primary-key }}
