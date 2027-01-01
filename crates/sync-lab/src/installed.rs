@@ -3,7 +3,7 @@
 use crate::{Lab, Library, host};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,14 +36,21 @@ impl Installed {
         let mut lab = Lab::new(daemon, library)?;
         lab.downloads = Some((2, Duration::from_secs(3600)));
         let root = lab.local("installed")?;
-        for (from, name) in [(cli, "putio-sync"), (daemon, "sync-daemon")] {
-            let to = root.join(name);
-            if fs::hard_link(from, &to).is_err() {
-                fs::copy(from, &to)?;
-            }
-        }
         let home = TempDir::new_in("/tmp")?;
-        Ok(Self { lab, root, home })
+        let installed = Self { lab, root, home };
+        installed.place(cli, "putio-sync")?;
+        installed.place(daemon, "sync-daemon")?;
+        Ok(installed)
+    }
+
+    /// Link a program into the folder. Linux refuses to run a file that is open for writing, and
+    /// a process that another test starts during a copy can keep it open.
+    pub fn place(&self, from: impl AsRef<Path>, name: &str) -> io::Result<()> {
+        let to = self.root.join(name);
+        if fs::hard_link(&from, &to).is_err() {
+            fs::copy(&from, &to)?;
+        }
+        Ok(())
     }
 
     pub fn command(&self, program: &str) -> Process {
@@ -135,7 +142,7 @@ impl Drop for Installed {
 }
 
 /// Every process with this path in its arguments.
-fn processes(path: &std::path::Path) -> io::Result<Vec<i32>> {
+fn processes(path: &Path) -> io::Result<Vec<i32>> {
     let list = Process::new("ps").args(["-axwwo", "pid=,args="]).output()?;
     assert!(list.status.success());
     let list = String::from_utf8_lossy(&list.stdout).into_owned();
