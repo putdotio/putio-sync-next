@@ -59,7 +59,7 @@ jobs:
         exclude:
           - system: macos
             linger: disable
-    runs-on: ${{ matrix.system == 'linux' && 'ubuntu-24.04' || vars.CI_RUNNER_MACOS || 'zci-macos' }}
+    runs-on: ${{ matrix.system == 'linux' && 'ubuntu-24.04' || 'macos-26' }}
     # Each runner is new and used once, so runs share nothing.
     concurrency:
       group: ${{ github.workflow }}-${{ matrix.system }}-${{ matrix.linger }}-${{ github.event.pull_request.number || github.run_id }}

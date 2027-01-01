@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event.pull_request.draft && fromJSON('["ubuntu-24.04"]') || fromJSON(format('["{0}", "ubuntu-24.04"]', vars.CI_RUNNER_MACOS || 'zci-macos')) }}
+        os: ${{ github.event.pull_request.draft && fromJSON('["ubuntu-24.04"]') || fromJSON('["macos-26", "ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
