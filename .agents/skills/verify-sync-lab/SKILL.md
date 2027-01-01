@@ -31,7 +31,7 @@ From the checkout root, with your change in place. Run `cargo fetch --locked` fi
 | Hot loops, buffers, concurrency | `cargo xtask lab time origin/main` | exit 0 |
 
 Exit 1 is a failed check. Exit 3 means the command could not run, so it proves nothing.
-`check` and `hunt` need Tear 0.4.0. `bench` and `time` need x86-64 Linux. `bench` also needs `strace` and no `TMPDIR`.
+`check` and `hunt` need the Tear version pinned in [.tear-version](../../../.tear-version). `bench` and `time` need x86-64 Linux. `bench` also needs `strace` and no `TMPDIR`.
 Run `time` on a quiet machine. Compare with the merge base if your branch is behind.
 
 Before you merge a change to scanning or planning, hunt with 5,000 runs on Linux.

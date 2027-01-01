@@ -215,14 +215,15 @@ jobs:
       - name: Install Tear
         if: matrix.tear
         env:
-          NAME: tear-0.4.0-x86_64-unknown-linux-gnu
           SHA256: 2f1b9d104b7f88c412cfd1c900f65d94dfa3154814ec979ac7695ab4a194b6d5
         run: |
+          version="$(tr -d '[:space:]' < .tear-version)"
+          name="tear-$version-x86_64-unknown-linux-gnu"
           cd "$RUNNER_TEMP"
-          curl --retry 2 -fsSLO "https://github.com/anomalyco/tear/releases/download/v0.4.0/$NAME.tar.gz"
-          echo "$SHA256  $NAME.tar.gz" | sha256sum -c -
-          tar -xzf "$NAME.tar.gz"
-          echo "$RUNNER_TEMP/$NAME" >> "$GITHUB_PATH"
+          curl --retry 2 -fsSLO "https://github.com/anomalyco/tear/releases/download/v$version/$name.tar.gz"
+          echo "$SHA256  $name.tar.gz" | sha256sum -c -
+          tar -xzf "$name.tar.gz"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug

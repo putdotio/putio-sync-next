@@ -22,7 +22,7 @@ The probe detected its open file and confirmed release. All three cases released
 
 ## Run
 
-Use [everystate 0.4.13](https://github.com/mattzcarey/everystate/releases/tag/v0.4.13) on `PATH`.
+Use the pinned [everystate](../../../.github/workflows/models.yml) on `PATH`.
 Check `everystate -version` and the release asset digest. From this skill's `model/` directory, run red first:
 
 ```sh

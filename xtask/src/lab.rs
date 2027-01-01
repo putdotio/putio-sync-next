@@ -6,7 +6,7 @@ use std::process::{Command, ExitCode, ExitStatus};
 use std::time::UNIX_EPOCH;
 use std::{env, fs};
 
-const TEAR: &str = "tear 0.4.0";
+const TEAR_VERSION: &str = include_str!("../../.tear-version");
 /// Tear uses 1 for a failure it found and 3 when it could not run.
 const BLOCKED: u8 = 3;
 const HUNT_SEED: &str = "218";
@@ -15,8 +15,7 @@ const STEP: [&str; 2] = ["TEAR_CALL_TIMEOUT_MS", "30000"];
 const PLANS: &str = "plans";
 const DOWNLOADS: &str = "downloads";
 const USAGE: &str = "usage: cargo xtask lab check [NAME | [--since BASE] [--shard I/N]] or lab matrix [BASE] or lab test --shard I/N or lab <hunt [downloads] | replay [downloads] TOKEN> [tear test options] or lab bench [--accept] or lab time REVISION or lab live";
-const REMEDY: &str =
-    "Install Tear 0.4.0 from https://github.com/anomalyco/tear/releases/tag/v0.4.0";
+const REMEDY: &str = "Install the Tear version pinned in .tear-version";
 
 fn tear() -> Result<(), String> {
     let output = Command::new("tear")
@@ -24,9 +23,11 @@ fn tear() -> Result<(), String> {
         .output()
         .map_err(|error| format!("{REMEDY} ({error})"))?;
     let found = String::from_utf8_lossy(&output.stdout);
-    match found.trim() {
-        TEAR => Ok(()),
-        found => Err(format!("{REMEDY} (found {found:?})")),
+    let expected = format!("tear {}", TEAR_VERSION.trim());
+    if found.trim() == expected {
+        Ok(())
+    } else {
+        Err(format!("{REMEDY} (expected {expected}, found {found:?})"))
     }
 }
 
