@@ -356,3 +356,4 @@ Use the SDK schemas for full response validation.
 | [Range](https://github.com/putdotio/go-putio/blob/v1.7.0/files.go) | `/media/2` serves eight seed bytes with open-ended ranges. It replaces URL discovery, redirects and media authorization with a local bearer check. |
 | [TUS](https://github.com/putdotio/go-putio/blob/v1.7.0/upload.go) | `/tus` and `/tus/1` replace the upload host and `/files/`. The probe requires `Tus-Resumable: 1.0.0`, uses a relative location and fixed lengths, and omits upload metadata and final file ID and CRC headers. |
 Temporary cache measurement note.
+Second warm cache measurement note.
