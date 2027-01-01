@@ -44,6 +44,7 @@ env:
 
 jobs:
   login:
+    name: login (${{ matrix.system == 'linux' && format('linux {0}', matrix.linger) || 'macos' }})
     if: >-
       github.repository == 'putdotio/putio-sync-next' &&
       (github.event_name == 'push' ||
@@ -54,10 +55,14 @@ jobs:
       matrix:
         # The macOS runner is shared, so it skips drafts.
         system: ${{ fromJSON(github.event.pull_request.draft && '["linux"]' || '["macos", "linux"]') }}
+        linger: [disable, enable]
+        exclude:
+          - system: macos
+            linger: disable
     runs-on: ${{ matrix.system == 'linux' && 'ubuntu-24.04' || vars.CI_RUNNER_MACOS || 'zci-macos' }}
     # Each runner is new and used once, so runs share nothing.
     concurrency:
-      group: ${{ github.workflow }}-${{ matrix.system }}-${{ github.event.pull_request.number || github.run_id }}
+      group: ${{ github.workflow }}-${{ matrix.system }}-${{ matrix.linger }}-${{ github.event.pull_request.number || github.run_id }}
       cancel-in-progress: true
     timeout-minutes: 20
     env:
@@ -146,11 +151,9 @@ jobs:
           user="$(id -u)"
           export XDG_RUNTIME_DIR="/run/user/$user"
           export SYNC_LAB_LOGIN="sudo systemctl restart user@$user.service"
-          for linger in disable enable; do
-            sudo loginctl "$linger-linger" "$USER"
-            sudo systemctl start "user@$user.service"
-            cargo test --frozen -p sync-lab --test login -- --nocapture
-          done
+          sudo loginctl "${{ matrix.linger }}-linger" "$USER"
+          sudo systemctl start "user@$user.service"
+          cargo test --frozen -p sync-lab --test login -- --nocapture
       - name: Remove the test unit and restore the linger setting
         if: always() && runner.os == 'Linux'
         run: *forget
