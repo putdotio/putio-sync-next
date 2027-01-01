@@ -171,7 +171,7 @@ A rustup or build failure invalidates the control.
 
 ## Hosted native checks
 
-The [PR workflow](../../../.github/workflows/rune.yml) fetches locked dependencies on macOS
+The [manual workflow](../../../.github/workflows/rune.yml) fetches locked dependencies on macOS
 and Windows. [The native script](native.sh) links the probe, runs its tests and drives the
 packaged executable headlessly with memory backends. It inspects the Windows setup file
 without running it. `CARGO_NET_OFFLINE=true` and `--frozen` prevent Cargo downloads.

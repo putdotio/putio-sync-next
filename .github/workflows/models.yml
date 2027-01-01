@@ -1,11 +1,13 @@
 name: Models
 
 on:
-  pull_request:
-    paths: [".github/workflows/models.yml", "testing/recovery/Records.*", "testing/recovery/TwoWay.*", "testing/recovery/records.sh"]
-  push:
-    branches: [main]
-    paths: [".github/workflows/models.yml", "testing/recovery/Records.*", "testing/recovery/TwoWay.*", "testing/recovery/records.sh"]
+  workflow_dispatch: &manual
+    inputs:
+      revision:
+        description: Full commit SHA to test
+        required: true
+        type: string
+  workflow_call: *manual
 
 permissions:
   contents: read
@@ -17,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision }}
           persist-credentials: false
       - name: Install everystate
         run: |

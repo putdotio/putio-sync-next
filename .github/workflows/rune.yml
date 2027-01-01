@@ -1,11 +1,13 @@
 name: Rune probe
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - testing/environments/rune/**
-      - .github/workflows/rune.yml
+  workflow_dispatch: &manual
+    inputs:
+      revision:
+        description: Full commit SHA to test
+        required: true
+        type: string
+  workflow_call: *manual
 
 permissions:
   contents: read
@@ -15,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event.pull_request.draft && fromJSON('["windows-2025"]') || fromJSON('["macos-26", "windows-2025"]') }}
+        os: [macos-26, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -29,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.revision }}
           persist-credentials: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

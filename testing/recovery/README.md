@@ -146,7 +146,7 @@ EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh
 EVERYSTATE=ABSOLUTE_PATH testing/recovery/records.sh long
 ```
 
-The first command also runs in [CI](../../.github/workflows/models.yml). An outside event is a step of
+The first command also runs in a [manual workflow](../../.github/workflows/models.yml). An outside event is a step of
 the user, of put.io or of the drive. `long` checks each fault against its intended rule:
 `FolderEdited` and `NewOnly` against `MarkRight`, `OldRecord` against `Explained`, and `AnyFile`
 against `Arrived`. An unrelated failure cannot count as detection of those faults.

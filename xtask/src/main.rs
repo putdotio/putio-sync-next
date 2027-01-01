@@ -153,9 +153,12 @@ fn main() -> ExitCode {
         Some("lab") => return lab::run(&args[1..]),
         Some("scenario" | "replay") => return scenario::run(&args),
         Some(command @ ("doctor" | "verify"))
-            if args[1..]
-                .iter()
-                .all(|arg| matches!(arg.as_str(), "--json" | "--offline" | "--without-lab")) =>
+            if args[1..].iter().all(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--json" | "--offline" | "--without-lab" | "--without-tests"
+                )
+            }) =>
         {
             command == "verify"
         }
@@ -163,7 +166,7 @@ fn main() -> ExitCode {
             report(
                 "usage",
                 "usage",
-                "cargo xtask <doctor|verify [--without-lab]|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--release] [--seed N] [--samples 2..50] or lab <check|test|hunt|replay TOKEN|live> on Linux or macOS, or lab <bench|time REVISION> on x86-64 Linux",
+                "cargo xtask <doctor|verify [--without-lab | --without-tests]|scenario NAME|replay FILE|ubuntu> [--json] or compare [resume] [--release] [--seed N] [--samples 2..50] or lab <check|test|hunt|replay TOKEN|live> on Linux or macOS, or lab <bench|time REVISION> on x86-64 Linux",
             );
             return ExitCode::from(2);
         }
@@ -260,9 +263,12 @@ fn main() -> ExitCode {
         if args.iter().any(|arg| arg == "--without-lab") {
             tests.extend(["--exclude", "sync-lab"]);
         }
-        passed &= check("tests", run(&tests), "Fix workspace test failures.");
+        let with_tests = !args.iter().any(|arg| arg == "--without-tests");
+        if with_tests {
+            passed &= check("tests", run(&tests), "Fix workspace test failures.");
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
+        if with_tests {
             passed &= check(
                 "first-launch",
                 run(&[
