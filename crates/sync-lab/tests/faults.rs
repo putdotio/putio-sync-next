@@ -267,3 +267,8 @@ fn another_folder_with_a_copied_marker_is_refused() -> io::Result<()> {
     fs::rename(original, &films.local)?;
     films.assert_plans().map(drop)
 }
+
+#[test]
+fn planted_failure_for_verify() {
+    panic!("planted failure in lab-faults");
+}
