@@ -33,26 +33,15 @@ Changes to filenames, pipes or `xtask` also need the [Windows checks](.github/wo
 A push to `main` runs the quick checks only when their saved dependency builds can change.
 
 The [full checks](.github/workflows/full.yml) are manual and run everything, including every lab suite, the planted bugs, the work budget and the Windows, macOS, drive, login and vault checks.
-A release must call them with the exact commit it ships and need their result. Nothing else starts them.
-Each slow workflow also takes a `revision` and can run alone.
-Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
-
-## Run the full checks before a merge
-
-Before you merge a change to the code that scans, plans, moves, restores, downloads or deletes files, or to login, vault or drive handling, run the full checks on the head commit of the pull request and wait for them to pass.
-That code is in these paths:
-
-- `crates/sync-core/src/`, `crates/sync-daemon/src/`, `crates/sync-client/src/` and `crates/putio-sdk/src/`
-- `crates/putio-sync/src/autostart.rs` and `crates/putio-sync/src/service.rs`
-- `Cargo.lock`, `rust-toolchain.toml` and any `Cargo.toml`, because they change how that code is built
-- `crates/sync-testkit/`, `xtask/`, `.cargo/config.toml`, `crates/putio-sync/examples/fixture-client.rs`, `crates/putio-sync/src/settings.rs`, `crates/sync-daemon/tests/named_pipe.rs` and `crates/sync-core/tests/filenames.rs`, because the Windows checks run only in the full checks
+They must pass on the exact commit before anything ships. A release workflow must call `full.yml` itself with that commit and need its result; nothing else starts them, and the repository has no release workflow yet.
+Anyone may start them earlier for a risky change, or run one slow workflow alone with a `revision`:
 
 ```sh
 gh workflow run full.yml --ref main -f revision="$(gh pr view NUMBER --json headRefOid --jq .headRefOid)"
 ```
 
-The run is named `Full checks of` and the commit. After a new push to the pull request, run them again.
-Changes only to docs, UI or CI do not need them.
+The run is named `Full checks of` and the commit. Starting it is optional and is not a merge rule.
+Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.
 
 ## Verify sign-in offline
 
