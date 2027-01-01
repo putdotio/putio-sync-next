@@ -52,9 +52,6 @@ jobs:
             ${{ runner.temp }}/cargo
           key: quick-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: quick-${{ matrix.name }}-
-      # Small disk syncs are most of the test time, and cost nothing in memory.
-      - name: Keep /tmp in memory
-        run: sudo mount -t tmpfs -o mode=1777 tmpfs /tmp
       # Under `cargo xtask`, Cargo sets variables that rebuild ring each time.
       - name: Lint
         if: matrix.name == 'verify'
