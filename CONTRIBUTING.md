@@ -44,7 +44,7 @@ That code is in these paths:
 
 - `crates/sync-core/src/`, `crates/sync-daemon/src/`, `crates/sync-client/src/` and `crates/putio-sdk/src/`
 - `crates/putio-sync/src/autostart.rs` and `crates/putio-sync/src/service.rs`
-- `Cargo.lock` and `rust-toolchain.toml`, because they change what that code is built with
+- `Cargo.lock`, `rust-toolchain.toml` and any `Cargo.toml`, because they change how that code is built
 
 ```sh
 gh workflow run full.yml --ref main -f revision="$(gh pr view NUMBER --json headRefOid --jq .headRefOid)"
