@@ -478,7 +478,7 @@ fn stop_does_not_mark_another_owners_lock_for_a_replacement_peer() -> io::Result
     let socket = profile.join(sync_client::SOCKET);
     let real = socket.with_extension("real");
     fs::rename(&socket, &real)?;
-    fs::copy(std::env::current_exe()?, sync.root.join("peer"))?;
+    sync.place(std::env::current_exe()?, "peer")?;
     let mut peer = sync
         .command("peer")
         .env("SYNC_LAB_OLD_PEER", &profile)
@@ -1017,7 +1017,7 @@ fn a_service_is_not_signaled_when_the_profile_moves_during_the_exchange() -> io:
     let got = profile.with_extension("got");
     let socket = profile.join(sync_client::SOCKET);
     let _ = fs::remove_file(&socket);
-    fs::copy(std::env::current_exe()?, sync.root.join("peer"))?;
+    sync.place(std::env::current_exe()?, "peer")?;
     let mut peer = sync
         .command("peer")
         .env("SYNC_LAB_MOVING_PEER", &profile)
@@ -1136,7 +1136,7 @@ fn a_running_reply_to_stop_only_ends_the_same_service() -> io::Result<()> {
             sync.kill()?;
             fs::remove_file(&socket)?;
         }
-        fs::copy(std::env::current_exe()?, sync.root.join("peer"))?;
+        sync.place(std::env::current_exe()?, "peer")?;
         let peer = sync
             .command("peer")
             .env("SYNC_LAB_RUNNING_REPLY", &profile)
@@ -1318,7 +1318,7 @@ fn a_v24_service_is_not_ended_through_a_replacement_peer() -> io::Result<()> {
     wait("the v24 peer did not yield its socket", || {
         unlinked.try_exists()
     })?;
-    fs::copy(std::env::current_exe()?, sync.root.join("peer"))?;
+    sync.place(std::env::current_exe()?, "peer")?;
     let mut replacement = sync
         .command("peer")
         .env("SYNC_LAB_REPLACEMENT_PEER", &profile)
