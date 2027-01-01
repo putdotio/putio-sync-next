@@ -26,13 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Recovery tests another sync-daemon, so it needs its own target.
           - name: verify
             tests: |
-              "$1" core cargo test --frozen -p sync-core
               "$1" workspace cargo test --frozen --workspace --exclude sync-lab --exclude sync-core
-          - name: recovery
+              "$1" recovery env CARGO_TARGET_DIR=target/recovery cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery
+          - name: files
             tests: |
-              "$1" recovery cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery
+              "$1" core cargo test --frozen -p sync-core
               "$1" lab-files cargo test --frozen -p sync-lab --test access --test first_parent --test locked --test lost_move --test move_status --test move_wait --test short --test transfers
               "$1" lab-faults cargo test --frozen -p sync-lab --lib --bins --test crash --test desktop_activity --test enumeration --test faults --test find --test login_promise --test reads
     runs-on: ubuntu-26.04
