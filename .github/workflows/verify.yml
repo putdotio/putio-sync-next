@@ -57,7 +57,7 @@ jobs:
           restore-keys: quick-${{ matrix.name }}-
       # Under `cargo xtask`, Cargo sets variables that rebuild ring each time.
       - name: Lint
-        if: matrix.name == 'verify'
+        if: matrix.name == 'files'
         run: |
           git diff --check HEAD^1 HEAD -- '*.md'
           bash testing/environments/ci.sh "$FLAGS; cargo build --frozen -p xtask && target/debug/xtask verify --lint --json"
