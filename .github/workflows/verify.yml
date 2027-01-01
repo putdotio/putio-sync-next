@@ -20,7 +20,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: none
 
 jobs:
-  # One machine took 3 to 4 minutes, and the load made timed tests fail.
+  # One machine took 3 to 4 minutes.
   quick:
     name: ${{ matrix.name }}
     strategy:
