@@ -28,11 +28,11 @@ They report `blocked` and exit `3` when a prerequisite or bundle blocks executio
 If Cargo fails before xtask starts, check the linker and repeat locked setup.
 
 A pull request runs the [quick checks](.github/workflows/verify.yml) with an [empty home and only loopback networking](testing/environments/ci.sh).
-The `verify` job runs `verify --lint`, the recovery tests and every other test outside `sync-core` and `sync-lab`. The `files` job runs `sync-core` and the lab suites named in the workflow. The SDK package, first launch and shared settings checks run only in the full checks.
-Changes to filenames, pipes or `xtask` also run the [Windows checks](.github/workflows/filenames.yml).
+The `quick verify` job runs `verify --lint`, the recovery tests and every other test outside `sync-core` and `sync-lab`. The `quick files` job runs `sync-core` and the lab suites named in the workflow. The `verify` check waits for both. The SDK package, first launch and shared settings checks run only in the full checks.
+Changes to filenames, pipes or `xtask` also need the [Windows checks](.github/workflows/filenames.yml); they run in the full checks, not on a pull request.
 A push to `main` runs the quick checks only when their saved dependency builds can change.
 
-The [full checks](.github/workflows/full.yml) are manual and run everything, including every lab suite, the planted bugs, the work budget and the macOS, drive, login and vault checks.
+The [full checks](.github/workflows/full.yml) are manual and run everything, including every lab suite, the planted bugs, the work budget and the Windows, macOS, drive, login and vault checks.
 A release must call them with the exact commit it ships and need their result. Nothing else starts them.
 Each slow workflow also takes a `revision` and can run alone.
 Local commands use Cargo's offline mode. It does not restrict sockets opened by tests.

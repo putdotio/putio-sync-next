@@ -22,7 +22,7 @@ env:
 jobs:
   # One machine took 3 to 4 minutes.
   quick:
-    name: ${{ matrix.name }}
+    name: quick ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
@@ -86,3 +86,15 @@ jobs:
         with:
           path: *cached
           key: *key
+
+  verify:
+    if: always()
+    needs: [quick]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Require the quick checks
+        env:
+          QUICK: ${{ needs.quick.result }}
+        run: test "$QUICK" = success
