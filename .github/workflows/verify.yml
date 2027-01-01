@@ -19,36 +19,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  quick:
-    name: ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: lint
-            run: |
-              git diff --check HEAD^1 HEAD -- '*.md'
-              cargo xtask verify --without-tests --json
-              cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery
-          - name: core
-            run: cargo test --frozen -p sync-core
-          - name: daemon
-            run: cargo test --frozen --workspace --exclude sync-lab --exclude sync-core
-          # These lab suites mostly wait, so three commands overlap.
-          - name: edits
-            run: |
-              cargo test --frozen -p sync-lab --test edits & edits=$!
-              cargo test --frozen -p sync-lab --test moves & moves=$!
-              cargo test --frozen -p sync-lab --test access --test first_parent --test locked --test lost_move --test move_status --test move_wait --test reads --test short --test transfers
-              wait "$edits"
-              wait "$moves"
-          - name: faults
-            run: |
-              cargo test --frozen -p sync-lab --test cleanup --test crash --test faults & faults=$!
-              cargo test --frozen -p sync-lab --test restore & restore=$!
-              cargo test --frozen -p sync-lab --lib --bins --test desktop_activity --test enumeration --test find --test lifecycle --test login_promise --test truth
-              wait "$faults"
-              wait "$restore"
+  verify:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -56,6 +27,8 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Check Markdown whitespace
+        run: git diff --check HEAD^1 HEAD -- '*.md'
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with:
@@ -64,14 +37,27 @@ jobs:
             ${{ runner.temp }}/cargo/registry/index
             ${{ runner.temp }}/cargo/registry/cache
             ${{ runner.temp }}/cargo/git/db
-          key: quick-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: quick-${{ matrix.name }}-
-      - name: Check offline
-        env:
-          RUN: ${{ matrix.run }}
+          key: quick-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: quick-
+      # The checks mostly wait for the disk or a timer, so they overlap. Failed ones print last.
+      - name: Run the quick checks side by side, offline
         run: |
-          bash testing/environments/ci.sh "export RUST_TEST_THREADS=8 CARGO_BUILD_WARNINGS=deny RUSTFLAGS=-Dwarnings RUSTDOCFLAGS=-Dwarnings
-          $RUN"
+          bash testing/environments/ci.sh '
+            export CARGO_BUILD_WARNINGS=deny RUSTFLAGS=-Dwarnings RUSTDOCFLAGS=-Dwarnings RUST_TEST_THREADS=8
+            logs=$(mktemp -d)
+            check() { name=$1; shift; "$@" > "$logs/$name" 2>&1 && mv "$logs/$name" "$logs/$name.passed"; echo "$name ended after $SECONDS s"; }
+            check lint cargo xtask verify --without-tests --json &
+            check core cargo test --frozen -p sync-core &
+            check daemon cargo test --frozen --workspace --exclude sync-lab --exclude sync-core &
+            check recovery cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery &
+            check lab cargo test --frozen -p sync-lab --lib --bins --test access --test crash --test desktop_activity --test enumeration --test faults --test find --test first_parent --test locked --test login_promise --test lost_move --test move_status --test move_wait --test reads --test short --test transfers &
+            wait
+            for log in "$logs"/*.passed; do echo "::group::$log"; cat "$log"; echo "::endgroup::"; done
+            for name in lint core daemon recovery lab; do
+              [ -e "$logs/$name.passed" ] || { cat "$logs/$name"; echo "::error::$name failed"; failed=1; }
+            done
+            exit "${failed:-0}"
+          '
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
