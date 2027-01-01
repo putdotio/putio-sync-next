@@ -51,7 +51,7 @@ jobs:
           path: &cached |
             target
             ${{ runner.temp }}/cargo
-          key: quick-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: quick-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/verify.yml') }}
           restore-keys: quick-${{ matrix.name }}-
       # Under `cargo xtask`, Cargo sets variables that rebuild ring each time.
       - name: Lint
