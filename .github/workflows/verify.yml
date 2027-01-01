@@ -34,28 +34,36 @@ jobs:
         with:
           path: &cached |
             target
-            ${{ runner.temp }}/cargo/registry/index
-            ${{ runner.temp }}/cargo/registry/cache
-            ${{ runner.temp }}/cargo/git/db
+            ${{ runner.temp }}/cargo
           key: quick-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: quick-
-      # The checks mostly wait for the disk or a timer, so they overlap. Failed ones print last.
-      - name: Run the quick checks side by side, offline
+      # Small disk syncs are most of the test time, and cost nothing in memory.
+      - name: Keep /tmp in memory
+        run: sudo mount -t tmpfs -o mode=1777 tmpfs /tmp
+      # Build everything first: a busy compiler makes the timed tests fail.
+      # Recovery tests another sync-daemon, so it needs its own target.
+      - name: Lint, build, then run the quick tests side by side, offline
         run: |
           bash testing/environments/ci.sh '
-            export CARGO_BUILD_WARNINGS=deny RUSTFLAGS=-Dwarnings RUSTDOCFLAGS=-Dwarnings RUST_TEST_THREADS=8
+            export CARGO_INCREMENTAL=0 CARGO_BUILD_WARNINGS=deny RUSTFLAGS=-Dwarnings RUSTDOCFLAGS=-Dwarnings
             logs=$(mktemp -d)
-            check() { name=$1; shift; "$@" > "$logs/$name" 2>&1 && mv "$logs/$name" "$logs/$name.passed"; echo "$name ended after $SECONDS s"; }
-            check lint cargo xtask verify --without-tests --json &
-            check core cargo test --frozen -p sync-core &
-            check daemon cargo test --frozen --workspace --exclude sync-lab --exclude sync-core &
-            check recovery cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery &
-            check lab cargo test --frozen -p sync-lab --lib --bins --test access --test crash --test desktop_activity --test enumeration --test faults --test find --test first_parent --test locked --test login_promise --test lost_move --test move_status --test move_wait --test reads --test short --test transfers &
+            each() {
+              "$1" core cargo test --frozen -p sync-core
+              "$1" workspace cargo test --frozen --workspace --exclude sync-lab --exclude sync-core
+              "$1" recovery env CARGO_TARGET_DIR=target/recovery cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery
+              "$1" lab-files cargo test --frozen -p sync-lab --test access --test first_parent --test locked --test lost_move --test move_status --test move_wait --test short --test transfers
+              "$1" lab-faults cargo test --frozen -p sync-lab --lib --bins --test crash --test desktop_activity --test enumeration --test faults --test find --test login_promise --test reads
+            }
+            build() { shift; "$@" --no-run; }
+            check() { name=$1; shift; "$@" > "$logs/$name" 2>&1 || mv "$logs/$name" "$logs/$name.failed"; echo "$name ended after $SECONDS s"; }
+            start() { check "$@" & }
+            cargo xtask verify --lint --json
+            each build
+            each start
             wait
-            for log in "$logs"/*.passed; do echo "::group::$log"; cat "$log"; echo "::endgroup::"; done
-            for name in lint core daemon recovery lab; do
-              [ -e "$logs/$name.passed" ] || { cat "$logs/$name"; echo "::error::$name failed"; failed=1; }
-            done
+            # Failed tests print last and stay open.
+            for log in $(ls "$logs" | grep -v failed); do echo "::group::$log passed"; cat "$logs/$log"; echo "::endgroup::"; done
+            for log in "$logs"/*.failed; do [ ! -e "$log" ] || { cat "$log"; echo "::error::$(basename "$log")"; failed=1; }; done
             exit "${failed:-0}"
           '
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -28,7 +28,7 @@ They report `blocked` and exit `3` when a prerequisite or bundle blocks executio
 If Cargo fails before xtask starts, check the linker and repeat locked setup.
 
 A pull request runs the [quick checks](.github/workflows/verify.yml) with an [empty home and only loopback networking](testing/environments/ci.sh).
-One job runs `verify --without-tests`, every test outside `sync-lab`, the recovery tests and the lab suites named in the workflow side by side.
+One job runs `verify --lint`, then every test outside `sync-lab`, the recovery tests and the lab suites named in the workflow side by side. `/tmp` is in memory there. The SDK package and shared settings checks run only in the full checks.
 Changes to filenames, pipes or `xtask` also run the [Windows checks](.github/workflows/filenames.yml).
 A push to `main` runs the quick checks only when their saved dependency builds can change.
 
