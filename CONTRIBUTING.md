@@ -28,7 +28,7 @@ They report `blocked` and exit `3` when a prerequisite or bundle blocks executio
 If Cargo fails before xtask starts, check the linker and repeat locked setup.
 
 A pull request runs the [quick checks](.github/workflows/verify.yml) with an [empty home and only loopback networking](testing/environments/ci.sh).
-`lint` runs `verify --without-tests`. The other jobs run every test outside `sync-lab`, and the lab suites named in the workflow.
+`lint` runs `verify --without-tests` and the recovery tests. The other jobs run every test outside `sync-lab`, and the lab suites named in the workflow.
 Changes to filenames, pipes or `xtask` also run the [Windows checks](.github/workflows/filenames.yml).
 A push to `main` runs the quick checks only when their saved dependency builds can change.
 

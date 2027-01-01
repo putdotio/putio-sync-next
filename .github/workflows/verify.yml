@@ -29,22 +29,26 @@ jobs:
             run: |
               git diff --check HEAD^1 HEAD -- '*.md'
               cargo xtask verify --without-tests --json
+              cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery
           - name: core
             run: cargo test --frozen -p sync-core
           - name: daemon
             run: cargo test --frozen --workspace --exclude sync-lab --exclude sync-core
-          - name: recovery
-            run: cargo test --frozen -p sync-daemon --features fixture --test first_launch --test recovery
+          # These lab suites mostly wait, so three commands overlap.
           - name: edits
             run: |
               cargo test --frozen -p sync-lab --test edits & edits=$!
+              cargo test --frozen -p sync-lab --test moves & moves=$!
               cargo test --frozen -p sync-lab --test access --test first_parent --test locked --test lost_move --test move_status --test move_wait --test reads --test short --test transfers
               wait "$edits"
+              wait "$moves"
           - name: faults
             run: |
               cargo test --frozen -p sync-lab --test cleanup --test crash --test faults & faults=$!
-              cargo test --frozen -p sync-lab --lib --bins --test desktop_activity --test enumeration --test find --test login_promise --test truth
+              cargo test --frozen -p sync-lab --test restore & restore=$!
+              cargo test --frozen -p sync-lab --lib --bins --test desktop_activity --test enumeration --test find --test lifecycle --test login_promise --test truth
               wait "$faults"
+              wait "$restore"
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
