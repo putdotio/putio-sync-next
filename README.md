@@ -1,4 +1,10 @@
-# put.io sync
+<div align="center">
+  <p>
+    <img src="assets/icon.png" width="72" alt="put.io boncuk">
+  </p>
+
+  <h1>put.io sync</h1>
+</div>
 
 The Rust rewrite of the folder sync CLI and desktop app is in development.
 The CLI and Rune desktop app will share a sync engine. The workspace includes the [Rust SDK](crates/putio-sdk).
