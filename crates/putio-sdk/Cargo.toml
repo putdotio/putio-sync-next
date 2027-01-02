@@ -7,7 +7,7 @@ license = "MIT"
 description = "Async put.io API contracts for Sync"
 repository = "https://github.com/putdotio/putio-sync-next"
 readme = "README.md"
-include = ["src/**", "tests/**", "README.md"]
+include = ["src/**", "tests/**", "README.md", "LICENSE"]
 
 [dependencies]
 base64 = "0.23"
