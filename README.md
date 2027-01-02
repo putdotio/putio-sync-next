@@ -17,3 +17,7 @@ For current releases, use the [CLI](https://github.com/putdotio/putio-sync/relea
 - [Set up and verify a clean checkout](CONTRIBUTING.md)
 - [Run the daemon offline in the sync lab](CONTRIBUTING.md#run-the-shipped-daemon-offline)
 - [Report a security or privacy issue privately](https://github.com/putdotio/.github/blob/main/SECURITY.md)
+
+## License
+
+[MIT](./LICENSE)
